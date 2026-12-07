@@ -7,6 +7,7 @@ service fails or rate-limits. Network access is isolated in this module so
 the rest of the app (and the tests) can mock it cleanly.
 """
 
+import logging
 import math
 import random
 import threading
@@ -17,6 +18,8 @@ from datetime import datetime, timezone
 import requests
 
 from .geo import haversine_miles
+
+logger = logging.getLogger(__name__)
 
 USER_AGENT = "TruckWeatherRouter/1.0 (take-home assessment project)"
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
@@ -65,7 +68,8 @@ def geocode(query):
 
     try:
         place = _nominatim_place(query)
-    except _ServiceUnavailable:
+    except _ServiceUnavailable as exc:
+        logger.warning("Nominatim unavailable (%s); falling back to Photon", exc)
         place = _photon_place(query)
 
     _geocode_cache[key] = place
@@ -352,7 +356,8 @@ def get_routes(origin, destination):
             [(origin["lat"], origin["lng"]), (destination["lat"], destination["lng"])],
             alternatives=3,
         )
-    except RoutingError:
+    except RoutingError as exc:
+        logger.warning("OSRM failed (%s); falling back to Valhalla", exc)
         routes = []
         for route in _valhalla_routes(origin, destination):
             if not _is_duplicate(route, routes):
@@ -493,6 +498,11 @@ def fetch_weather(coordinates):
                 )
             }
             if still_missing:
+                logger.warning(
+                    "Open-Meteo failed (%s); falling back to MET Norway for %d points",
+                    first_error,
+                    len(still_missing),
+                )
                 _fetch_weather_met_norway(still_missing, now)  # raises on failure
 
     for index, (lat, lng) in enumerate(coordinates):

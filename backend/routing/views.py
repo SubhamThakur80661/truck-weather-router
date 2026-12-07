@@ -1,5 +1,6 @@
 """API views: POST /api/plan-route/ and GET /api/health/."""
 
+import logging
 from datetime import datetime, timedelta, timezone
 
 from rest_framework import status
@@ -8,6 +9,8 @@ from rest_framework.response import Response
 
 from . import geo, risk, services
 from .serializers import PlanRouteSerializer
+
+logger = logging.getLogger(__name__)
 
 SLIDER_HOURS = 49  # slider offsets 0..48 inclusive
 
@@ -50,11 +53,13 @@ def plan_route(request):
         origin = services.geocode(data["origin"])
         destination = services.geocode(data["destination"])
     except services.GeocodeError as exc:
+        logger.warning("Geocoding failed for %r/%r: %s", data["origin"], data["destination"], exc)
         return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
     try:
         raw_routes = services.get_routes(origin, destination)
     except services.RoutingError as exc:
+        logger.warning("Routing failed (%s -> %s): %s", data["origin"], data["destination"], exc)
         return Response({"error": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
 
     # Build checkpoints for every route first so weather can be fetched for
@@ -86,6 +91,13 @@ def plan_route(request):
     try:
         forecasts = services.fetch_weather(all_coordinates)
     except services.WeatherError as exc:
+        logger.warning(
+            "Weather failed (%s -> %s, %d checkpoints): %s",
+            data["origin"],
+            data["destination"],
+            len(all_coordinates),
+            exc,
+        )
         return Response({"error": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
 
     forecast_iter = iter(forecasts)
