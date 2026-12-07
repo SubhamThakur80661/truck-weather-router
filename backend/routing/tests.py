@@ -398,3 +398,46 @@ class ProviderFallbackTests(SimpleTestCase):
             place = services.geocode("Fallback Town")
         self.assertEqual(place["name"], "Fallback Town")
         services._geocode_cache.pop("fallback town", None)
+
+
+class MetNorwayFallbackTests(SimpleTestCase):
+    def test_met_norway_parsing_and_snow_split(self):
+        payload = {
+            "properties": {
+                "timeseries": [
+                    {
+                        "time": "2026-12-07T12:00:00Z",
+                        "data": {
+                            "instant": {"details": {"wind_speed": 10.0, "air_temperature": -2.0}},
+                            "next_1_hours": {"details": {"precipitation_amount": 25.4}},
+                        },
+                    },
+                    {
+                        "time": "2026-12-07T13:00:00Z",
+                        "data": {
+                            "instant": {"details": {"wind_speed": 5.0, "air_temperature": 8.0}},
+                            "next_1_hours": {"details": {"precipitation_amount": 12.7}},
+                        },
+                    },
+                ]
+            }
+        }
+
+        class FakeResponse:
+            status_code = 200
+
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return payload
+
+        services._weather_cache.pop((10.0, 20.0), None)
+        with patch("routing.services.requests.get", return_value=FakeResponse()):
+            services._fetch_weather_met_norway({(10.0, 20.0): (10.0, 20.0)}, now=0.0)
+        forecast = services._weather_cache[(10.0, 20.0)][1]
+        self.assertAlmostEqual(forecast["wind_mph"][0], 22.3694, places=3)
+        self.assertAlmostEqual(forecast["snow_in_hr"][0], 1.0, places=3)  # -2 C -> snow
+        self.assertEqual(forecast["rain_in_hr"][0], 0.0)
+        self.assertAlmostEqual(forecast["rain_in_hr"][1], 0.5, places=3)  # 8 C -> rain
+        services._weather_cache.pop((10.0, 20.0), None)

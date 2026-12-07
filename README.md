@@ -32,7 +32,7 @@ backend/    Django 5 + Django REST Framework API
     geo.py        Haversine distances, checkpoint interpolation, ETAs
     services.py   Nominatim geocoding, OSRM routing, Open-Meteo weather
     views.py      POST /api/plan-route/, GET /api/health/
-    tests.py      29 unit/API tests (all external HTTP mocked)
+    tests.py      30 unit/API tests (all external HTTP mocked)
 samples/    A captured real API response (Dallas → Chicago)
 ```
 
@@ -42,14 +42,14 @@ All third-party services are free and need no API keys:
 |-----------|----------------|---------------------------------------------------|
 | Geocoding | Nominatim      | Cached in memory; 1 req/s policy honoured; Photon fallback |
 | Routing   | OSRM (public)  | `alternatives=3`; via-point variants; Valhalla fallback |
-| Weather   | Open-Meteo     | Batched multi-coordinate hourly forecasts         |
+| Weather   | Open-Meteo     | Batched hourly forecasts; MET Norway fallback     |
 | Map tiles | OpenStreetMap  | Rendered with Leaflet + leaflet.heat              |
 
 Weather responses are deduplicated on a ~1 km grid and cached for 30
 minutes, so overlapping routes and repeat plans cost almost no API calls.
 Upstream calls retry with backoff on rate limits/server errors, geocoding
-falls back to Photon and routing to Valhalla when a primary free endpoint
-throttles the host IP, and remaining failures return clean errors (400 for
+falls back to Photon, routing to Valhalla and weather to MET Norway when a
+primary free endpoint throttles the host IP, and remaining failures return clean errors (400 for
 bad input/geocoding, 502 for routing/weather outages).
 
 ## Setup
@@ -223,7 +223,7 @@ cd backend
 ../venv/bin/python manage.py test
 ```
 
-29 tests cover: wind/rain/snow threshold boundaries, load-rule escalations,
+30 tests cover: wind/rain/snow threshold boundaries, load-rule escalations,
 worst-component checkpoint risk, segment-mile aggregation, recommendation
 ordering (each tie-break level), checkpoint spacing/ETA maths on a synthetic
 straight-line route, nearest-hour weather selection, and the API end-to-end

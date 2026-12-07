@@ -379,9 +379,12 @@ def get_routes(origin, destination):
 # Weather (Open-Meteo)
 # ---------------------------------------------------------------------------
 
-WEATHER_CHUNK_SIZE = 5  # coordinates per request: small batches are kinder
-# to the free tier's per-IP rate limits, and each chunk is cached separately
-# so partial progress survives a transient upstream failure.
+WEATHER_CHUNK_SIZE = 20  # coordinates per request: fewer, larger batches
+# mean fewer HTTP calls against the free tier's per-IP rate limits, and each
+# chunk is cached separately so partial progress survives a transient failure.
+MET_NORWAY_URL = "https://api.met.no/weatherapi/locationforecast/2.0/compact"
+MS_TO_MPH = 2.23694
+MM_TO_INCH = 0.0393701
 
 
 def _fetch_weather_chunk(coordinates):
@@ -471,7 +474,7 @@ def fetch_weather(coordinates):
         # Chunks are independent HTTP calls; fetching them concurrently keeps
         # plan latency low even for long routes with many checkpoints.
         first_error = None
-        with ThreadPoolExecutor(max_workers=5) as pool:
+        with ThreadPoolExecutor(max_workers=3) as pool:
             futures = [pool.submit(fetch_chunk, ck, cc) for ck, cc in chunks]
             for future in futures:
                 try:
@@ -479,12 +482,75 @@ def fetch_weather(coordinates):
                 except WeatherError as exc:
                     first_error = first_error or exc
         if first_error is not None:
-            raise first_error
+            # Open-Meteo's free tier throttles shared IPs hard; fall back to
+            # MET Norway for whatever is still missing before giving up.
+            still_missing = {
+                key: coord
+                for key, coord in missing.items()
+                if not (
+                    _weather_cache.get(key)
+                    and now - _weather_cache[key][0] < WEATHER_CACHE_TTL
+                )
+            }
+            if still_missing:
+                _fetch_weather_met_norway(still_missing, now)  # raises on failure
 
     for index, (lat, lng) in enumerate(coordinates):
         if forecasts[index] is None:
             forecasts[index] = _weather_cache[_cache_key(lat, lng)][1]
     return forecasts
+
+
+def _fetch_weather_met_norway(missing, now):
+    """Fallback weather via MET Norway (free, no key) into the shared cache.
+
+    ``missing`` maps cache key -> (lat, lng). MET Norway's compact forecast
+    has no separate snowfall amount, so precipitation at or below 0 C is
+    counted as snow and above 0 C as rain (fallback-path approximation).
+    """
+
+    def fetch_one(item):
+        key, (lat, lng) = item
+        try:
+            response = requests.get(
+                MET_NORWAY_URL,
+                params={"lat": f"{lat:.4f}", "lon": f"{lng:.4f}"},
+                headers={"User-Agent": USER_AGENT},
+                timeout=HTTP_TIMEOUT,
+            )
+            response.raise_for_status()
+            series = (
+                ((response.json() or {}).get("properties") or {}).get("timeseries") or []
+            )
+        except (requests.RequestException, ValueError) as exc:
+            raise WeatherError("Weather service request failed.") from exc
+        if not series:
+            raise WeatherError("Weather service returned no hourly data.")
+
+        times, wind, rain, snow = [], [], [], []
+        for entry in series:
+            data = entry.get("data") or {}
+            instant = (data.get("instant") or {}).get("details") or {}
+            next_hour = (data.get("next_1_hours") or {}).get("details") or {}
+            precip_mm = float(next_hour.get("precipitation_amount") or 0.0)
+            temp_c = instant.get("air_temperature")
+            times.append(_parse_hour(entry["time"].replace("Z", "+00:00")))
+            wind.append(float(instant.get("wind_speed") or 0.0) * MS_TO_MPH)
+            precip_in = precip_mm * MM_TO_INCH
+            if temp_c is not None and float(temp_c) <= 0:
+                rain.append(0.0)
+                snow.append(precip_in)
+            else:
+                rain.append(precip_in)
+                snow.append(0.0)
+        forecast = {"times": times, "wind_mph": wind, "rain_in_hr": rain, "snow_in_hr": snow}
+        with _weather_cache_lock:
+            _weather_cache[key] = (now, forecast)
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        futures = [pool.submit(fetch_one, item) for item in missing.items()]
+        for future in futures:
+            future.result()  # propagates WeatherError on failure
 
 
 def _parse_hour(value):
