@@ -31,7 +31,7 @@ export default function RouteForm({ form, onChange, onSubmit, loading }) {
           Load weight (lb)
           <input
             type="number"
-            min="1"
+            min="0"
             max="200000"
             step="100"
             value={form.loadWeightLb}
