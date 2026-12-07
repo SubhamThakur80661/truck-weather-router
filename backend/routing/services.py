@@ -137,18 +137,19 @@ def _photon_place(query):
 # ---------------------------------------------------------------------------
 
 
-def _get_with_retry(url, params, error):
+def _get_with_retry(url, params, error, attempts=4):
     """GET JSON with backoff retries on transient failures.
 
-    Rate limits (429) and server errors (5xx) retry up to 3 more times with
-    growing, jittered sleeps — free public endpoints throttle shared IPs in
-    bursts, and a short wait usually clears it. Other 4xx fail fast.
-    ``error`` is the exception instance to raise on final failure.
+    Rate limits (429) and server errors (5xx) retry with growing, jittered
+    sleeps — free public endpoints throttle shared IPs in bursts, and a
+    short wait usually clears it. Other 4xx fail fast. Callers with a fast
+    fallback provider pass a smaller ``attempts`` so the fallback engages
+    sooner. ``error`` is the exception instance to raise on final failure.
     """
     backoff = [2.0, 5.0, 10.0]
     last_error = None
     rate_limited = False
-    for attempt in range(4):
+    for attempt in range(attempts):
         try:
             response = requests.get(
                 url,
@@ -158,19 +159,19 @@ def _get_with_retry(url, params, error):
             )
         except requests.RequestException as exc:
             last_error = exc
-            if attempt < 3:
-                time.sleep(backoff[attempt] + random.uniform(0, 1))
+            if attempt < attempts - 1:
+                time.sleep(backoff[min(attempt, 2)] + random.uniform(0, 1))
                 continue
             break
         if response.status_code == 429:
             rate_limited = True
-            if attempt < 3:
-                time.sleep(backoff[attempt] + random.uniform(0, 1))
+            if attempt < attempts - 1:
+                time.sleep(backoff[min(attempt, 2)] + random.uniform(0, 1))
                 continue
             break
         if response.status_code >= 500:
-            if attempt < 3:
-                time.sleep(backoff[attempt] + random.uniform(0, 1))
+            if attempt < attempts - 1:
+                time.sleep(backoff[min(attempt, 2)] + random.uniform(0, 1))
                 continue
             last_error = requests.HTTPError(f"HTTP {response.status_code}")
             break
@@ -199,6 +200,7 @@ def _osrm_request(coordinates, alternatives=1):
             "steps": "false",
         },
         RoutingError("Routing service request failed."),
+        attempts=2,  # Valhalla fallback engages sooner when OSRM throttles
     )
 
     if payload.get("code") != "Ok" or not payload.get("routes"):
@@ -557,7 +559,7 @@ def _fetch_weather_met_norway(missing, now):
         with _weather_cache_lock:
             _weather_cache[key] = (now, forecast)
 
-    with ThreadPoolExecutor(max_workers=5) as pool:
+    with ThreadPoolExecutor(max_workers=8) as pool:
         futures = [pool.submit(fetch_one, item) for item in missing.items()]
         for future in futures:
             future.result()  # propagates WeatherError on failure
