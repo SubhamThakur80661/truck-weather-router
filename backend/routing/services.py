@@ -232,12 +232,11 @@ def _is_duplicate(candidate, existing):
     return False
 
 
-def _via_point_variants(origin, destination, base_route):
-    """Generate alternative routes via a point offset from the route midpoint.
+def _via_points(origin, destination, base_route):
+    """Two via-points offset perpendicular from the base route's midpoint.
 
-    The via point sits perpendicular to the origin->destination direction at
-    the base route's midpoint, offset by 0.3-0.5 degrees scaled by trip
-    length (longer trips need a bigger nudge to change the corridor).
+    Offset 0.3-0.5 degrees, scaled by trip length (longer trips need a
+    bigger nudge to change the corridor).
     """
     geometry = base_route["geometry"]
     mid_lat, mid_lng = geometry[len(geometry) // 2]
@@ -250,9 +249,16 @@ def _via_point_variants(origin, destination, base_route):
     total_miles = haversine_miles(origin["lat"], origin["lng"], destination["lat"], destination["lng"])
     delta = min(0.5, max(0.3, total_miles / 1500.0))
 
+    return [
+        (mid_lat + sign * delta * perp_y, mid_lng + sign * delta * perp_x)
+        for sign in (1, -1)
+    ]
+
+
+def _via_point_variants(origin, destination, base_route):
+    """Generate alternative routes via a point offset from the route midpoint."""
     variants = []
-    for sign in (1, -1):
-        via = (mid_lat + sign * delta * perp_y, mid_lng + sign * delta * perp_x)
+    for via in _via_points(origin, destination, base_route):
         try:
             raw_routes = _osrm_request(
                 [(origin["lat"], origin["lng"]), via, (destination["lat"], destination["lng"])],
@@ -290,18 +296,20 @@ def _decode_polyline6(shape):
     return coordinates
 
 
-def _valhalla_routes(origin, destination):
+def _valhalla_routes(origin, destination, via=None):
     """Fallback routing via the public Valhalla demo (free, no key).
 
-    Returns normalised routes (primary + up to 2 alternates).
+    Returns normalised routes (primary + up to 2 alternates; no alternates
+    when routing through an explicit via-point).
     """
+    locations = [{"lat": origin["lat"], "lon": origin["lng"]}]
+    if via is not None:
+        locations.append({"lat": via[0], "lon": via[1]})
+    locations.append({"lat": destination["lat"], "lon": destination["lng"]})
     payload = {
-        "locations": [
-            {"lat": origin["lat"], "lon": origin["lng"]},
-            {"lat": destination["lat"], "lon": destination["lng"]},
-        ],
+        "locations": locations,
         "costing": "auto",
-        "alternates": 2,
+        "alternates": 0 if via is not None else 2,
         "directions_options": {"units": "miles"},
     }
     try:
@@ -364,6 +372,16 @@ def get_routes(origin, destination):
         for route in _valhalla_routes(origin, destination):
             if not _is_duplicate(route, routes):
                 routes.append(route)
+        if len(routes) < 3:
+            for via in _via_points(origin, destination, routes[0]):
+                if len(routes) >= 3:
+                    break
+                try:
+                    variant = _valhalla_routes(origin, destination, via=via)[0]
+                except RoutingError:
+                    continue
+                if not _is_duplicate(variant, routes):
+                    routes.append(variant)
         return routes[:3]
 
     routes = []
