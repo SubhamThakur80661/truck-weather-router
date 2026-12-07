@@ -1,0 +1,166 @@
+import { useEffect, useRef } from "react";
+import L from "leaflet";
+import "leaflet/dist/leaflet.css";
+import "leaflet.heat";
+
+import { HEAT_GRADIENT, RISK_LEVELS, formatEta, heatIntensity, riskColor, riskName } from "../risk";
+
+const ROUTE_COLORS = { selected: "#1565c0", recommended: "#1565c0", other: "#8a94a6" };
+
+function checkpointScore(cp, sliderHour) {
+  return sliderHour === null ? cp.risk_score : cp.hourly_risk_scores[sliderHour];
+}
+
+function popupHtml(cp, sliderHour) {
+  const sliderLine =
+    sliderHour === null
+      ? ""
+      : `<div>Risk at +${sliderHour}h forecast: <strong>${riskName(cp.hourly_risk_scores[sliderHour])}</strong></div>`;
+  return `
+    <div class="checkpoint-popup">
+      <div><strong>Mile ${cp.distance_miles.toFixed(1)}</strong> · ETA ${formatEta(cp.eta_iso)}</div>
+      <div>Wind: ${cp.wind_mph.toFixed(1)} mph</div>
+      <div>Rain: ${cp.rain_in_hr.toFixed(2)} in/hr</div>
+      <div>Snow: ${cp.snow_in_hr.toFixed(2)} in/hr</div>
+      <div>Risk at ETA: <strong>${cp.risk_level}</strong></div>
+      ${sliderLine}
+    </div>`;
+}
+
+export default function MapView({ routes, selectedId, sliderHour, meta, onSelectRoute }) {
+  const containerRef = useRef(null);
+  const mapRef = useRef(null);
+  const layersRef = useRef({ routes: null, checkpoints: null, heat: null, endpoints: null });
+
+  // Initialise the map once.
+  useEffect(() => {
+    if (mapRef.current) return;
+    const map = L.map(containerRef.current, { renderer: L.canvas() }).setView([39.5, -98.35], 4);
+    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      maxZoom: 18,
+      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+    }).addTo(map);
+    layersRef.current.routes = L.layerGroup().addTo(map);
+    layersRef.current.heat = L.heatLayer([], {
+      radius: 38,
+      blur: 24,
+      maxZoom: 9,
+      max: 1.0,
+      gradient: HEAT_GRADIENT,
+    }).addTo(map);
+    layersRef.current.checkpoints = L.layerGroup().addTo(map);
+    layersRef.current.endpoints = L.layerGroup().addTo(map);
+    mapRef.current = map;
+    return () => {
+      map.remove();
+      mapRef.current = null;
+    };
+  }, []);
+
+  // Draw route polylines + endpoints; fit the map when new data arrives.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !routes.length) return;
+    const { routes: routeLayer, endpoints } = layersRef.current;
+    routeLayer.clearLayers();
+    endpoints.clearLayers();
+
+    const bounds = L.latLngBounds([]);
+    routes.forEach((route) => {
+      const selected = route.id === selectedId;
+      const line = L.polyline(route.geometry, {
+        color: selected ? ROUTE_COLORS.selected : ROUTE_COLORS.other,
+        weight: selected ? 6 : 3,
+        opacity: selected ? 0.95 : 0.55,
+      });
+      line.routeId = route.id;
+      line.on("click", () => onSelectRoute(route.id));
+      line.addTo(routeLayer);
+      bounds.extend(line.getBounds());
+    });
+
+    if (meta) {
+      const addEndpoint = (place, label) => {
+        L.circleMarker([place.lat, place.lng], {
+          radius: 7,
+          color: "#111",
+          weight: 2,
+          fillColor: "#fff",
+          fillOpacity: 1,
+        })
+          .bindPopup(`<strong>${label}</strong><br/>${place.name}`)
+          .addTo(endpoints);
+      };
+      addEndpoint(meta.origin, "Origin");
+      addEndpoint(meta.destination, "Destination");
+    }
+
+    map.fitBounds(bounds.pad(0.08));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [routes]);
+
+  // Restyle polylines when the selection changes (without refitting).
+  useEffect(() => {
+    const { routes: routeLayer } = layersRef.current;
+    if (!routeLayer) return;
+    routeLayer.eachLayer((layer) => {
+      const selected = layer.routeId === selectedId;
+      layer.setStyle({
+        color: selected ? ROUTE_COLORS.selected : ROUTE_COLORS.other,
+        weight: selected ? 6 : 3,
+        opacity: selected ? 0.95 : 0.55,
+      });
+      if (selected) layer.bringToFront();
+    });
+  }, [routes, selectedId]);
+
+  // Draw checkpoints + heatmap for the selected route; slider moves only
+  // restyle existing data (no refetch), so interaction stays smooth.
+  useEffect(() => {
+    const { checkpoints: checkpointLayer, heat } = layersRef.current;
+    if (!checkpointLayer || !heat) return;
+    checkpointLayer.clearLayers();
+
+    const route = routes.find((r) => r.id === selectedId) || routes[0];
+    if (!route) {
+      heat.setLatLngs([]);
+      return;
+    }
+
+    const heatPoints = route.checkpoints.map((cp) => [
+      cp.lat,
+      cp.lng,
+      heatIntensity(checkpointScore(cp, sliderHour)),
+    ]);
+    heat.setLatLngs(heatPoints);
+
+    route.checkpoints.forEach((cp) => {
+      const score = checkpointScore(cp, sliderHour);
+      L.circleMarker([cp.lat, cp.lng], {
+        radius: 6,
+        color: "#ffffff",
+        weight: 1.5,
+        fillColor: riskColor(score),
+        fillOpacity: 0.95,
+      })
+        .bindPopup(popupHtml(cp, sliderHour))
+        .addTo(checkpointLayer);
+    });
+  }, [routes, selectedId, sliderHour]);
+
+  return (
+    <div className="map-wrap">
+      <div ref={containerRef} className="map" />
+      <div className="map-legend">
+        <strong>Weather risk</strong>
+        {RISK_LEVELS.map((level) => (
+          <div key={level.score} className="legend-row">
+            <span className="risk-dot" style={{ backgroundColor: level.color }} />
+            {level.name}
+          </div>
+        ))}
+        <div className="legend-note">Heatmap + markers follow the forecast slider.</div>
+      </div>
+    </div>
+  );
+}

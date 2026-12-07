@@ -1,0 +1,139 @@
+"""API views: POST /api/plan-route/ and GET /api/health/."""
+
+from datetime import datetime, timedelta, timezone
+
+from rest_framework import status
+from rest_framework.decorators import api_view
+from rest_framework.response import Response
+
+from . import geo, risk, services
+from .serializers import PlanRouteSerializer
+
+SLIDER_HOURS = 49  # slider offsets 0..48 inclusive
+
+
+@api_view(["GET"])
+def health(request):
+    return Response({"status": "ok"})
+
+
+def _parse_departure(value):
+    """Parse an ISO datetime; naive values are treated as UTC."""
+    moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
+
+
+def _iso(moment):
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _risk_at(forecast, moment, load_weight_lb):
+    weather = services.weather_at(forecast, moment)
+    return risk.checkpoint_risk(
+        weather["wind_mph"], weather["rain_in_hr"], weather["snow_in_hr"], load_weight_lb
+    )
+
+
+@api_view(["POST"])
+def plan_route(request):
+    serializer = PlanRouteSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    data = serializer.validated_data
+
+    departure = _parse_departure(data["departure_datetime"])
+    load_weight_lb = data["load_weight_lb"]
+    interval_miles = data["sample_interval_miles"]
+
+    try:
+        origin = services.geocode(data["origin"])
+        destination = services.geocode(data["destination"])
+    except services.GeocodeError as exc:
+        return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        raw_routes = services.get_routes(origin, destination)
+    except services.RoutingError as exc:
+        return Response({"error": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
+
+    # Build checkpoints for every route first so weather can be fetched for
+    # all coordinates in a handful of batched calls.
+    routes = []
+    all_coordinates = []
+    for index, raw in enumerate(raw_routes):
+        checkpoints = geo.build_checkpoints(
+            raw["geometry"],
+            raw["distance_miles"],
+            raw["duration_seconds"],
+            departure,
+            interval_miles,
+        )
+        routes.append(
+            {
+                "id": index + 1,
+                "distance_miles": round(raw["distance_miles"], 1),
+                "duration_seconds": int(round(raw["duration_seconds"])),
+                "geometry": [
+                    [round(lat, 5), round(lng, 5)]
+                    for lat, lng in geo.simplify_geometry(raw["geometry"])
+                ],
+                "checkpoints": checkpoints,
+            }
+        )
+        all_coordinates.extend((cp["lat"], cp["lng"]) for cp in checkpoints)
+
+    try:
+        forecasts = services.fetch_weather(all_coordinates)
+    except services.WeatherError as exc:
+        return Response({"error": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
+
+    forecast_iter = iter(forecasts)
+    for route in routes:
+        for cp in route["checkpoints"]:
+            forecast = next(forecast_iter)
+            eta_weather = services.weather_at(forecast, cp["eta"])
+            score = risk.checkpoint_risk(
+                eta_weather["wind_mph"],
+                eta_weather["rain_in_hr"],
+                eta_weather["snow_in_hr"],
+                load_weight_lb,
+            )
+            cp["eta_iso"] = _iso(cp.pop("eta"))
+            cp["wind_mph"] = round(eta_weather["wind_mph"], 1)
+            cp["rain_in_hr"] = round(eta_weather["rain_in_hr"], 3)
+            cp["snow_in_hr"] = round(eta_weather["snow_in_hr"], 2)
+            cp["risk_score"] = score
+            cp["risk_level"] = risk.LEVEL_NAMES[score]
+            # Risk at departure+0h .. departure+48h for the forecast slider.
+            cp["hourly_risk_scores"] = [
+                _risk_at(forecast, departure + timedelta(hours=offset), load_weight_lb)
+                for offset in range(SLIDER_HOURS)
+            ]
+        route["summary"] = risk.summarise_route(
+            route["checkpoints"], route["distance_miles"], route["duration_seconds"]
+        )
+
+    routes = risk.rank_routes(routes)
+
+    notes = []
+    if len(routes) < 3:
+        notes.append(
+            f"Only {len(routes)} distinct route(s) exist between these locations; "
+            "showing all available options."
+        )
+
+    return Response(
+        {
+            "routes": routes,
+            "meta": {
+                "origin": origin,
+                "destination": destination,
+                "departure_datetime": _iso(departure),
+                "load_weight_lb": load_weight_lb,
+                "sample_interval_miles": interval_miles,
+                "routes_returned": len(routes),
+                "notes": notes,
+            },
+        }
+    )
