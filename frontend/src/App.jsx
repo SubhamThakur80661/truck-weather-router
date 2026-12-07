@@ -3,6 +3,7 @@ import { useMemo, useState } from "react";
 import { planRoute } from "./api";
 import CheckpointList from "./components/CheckpointList";
 import MapView from "./components/MapView";
+import ErrorBoundary from "./components/ErrorBoundary";
 import RouteCards from "./components/RouteCards";
 import RouteForm from "./components/RouteForm";
 
@@ -125,13 +126,15 @@ export default function App() {
         </aside>
 
         <main className="map-area">
-          <MapView
-            routes={routes}
-            selectedId={selectedRoute?.id ?? null}
-            sliderHour={sliderHour}
-            meta={result?.meta ?? null}
-            onSelectRoute={setSelectedId}
-          />
+          <ErrorBoundary fallback={<p className="empty-state">The map could not load, but route results are still available on the left.</p>}>
+            <MapView
+              routes={routes}
+              selectedId={selectedRoute?.id ?? null}
+              sliderHour={sliderHour}
+              meta={result?.meta ?? null}
+              onSelectRoute={setSelectedId}
+            />
+          </ErrorBoundary>
         </main>
       </div>
     </div>

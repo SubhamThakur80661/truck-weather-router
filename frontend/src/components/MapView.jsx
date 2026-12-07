@@ -1,7 +1,19 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
-import "leaflet.heat";
+
+// leaflet.heat is a UMD plugin that expects a global `L`. A static import can
+// throw in production bundles (where Rollup does not set window.L) and blank
+// the whole app, so load it lazily after exposing L, and degrade gracefully
+// to markers-only if it ever fails.
+let heatPluginPromise = null;
+function loadHeatPlugin() {
+  if (!heatPluginPromise) {
+    window.L = L;
+    heatPluginPromise = import("leaflet.heat").catch(() => null);
+  }
+  return heatPluginPromise;
+}
 
 import { HEAT_GRADIENT, RISK_LEVELS, formatEta, heatIntensity, riskColor, riskName } from "../risk";
 
@@ -31,8 +43,9 @@ export default function MapView({ routes, selectedId, sliderHour, meta, onSelect
   const containerRef = useRef(null);
   const mapRef = useRef(null);
   const layersRef = useRef({ routes: null, checkpoints: null, heat: null, endpoints: null });
+  const [heatReady, setHeatReady] = useState(false);
 
-  // Initialise the map once.
+  // Initialise the map once; add the heat layer when its plugin arrives.
   useEffect(() => {
     if (mapRef.current) return;
     const map = L.map(containerRef.current, { renderer: L.canvas() }).setView([39.5, -98.35], 4);
@@ -41,17 +54,25 @@ export default function MapView({ routes, selectedId, sliderHour, meta, onSelect
       attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
     }).addTo(map);
     layersRef.current.routes = L.layerGroup().addTo(map);
-    layersRef.current.heat = L.heatLayer([], {
-      radius: 38,
-      blur: 24,
-      maxZoom: 9,
-      max: 1.0,
-      gradient: HEAT_GRADIENT,
-    }).addTo(map);
     layersRef.current.checkpoints = L.layerGroup().addTo(map);
     layersRef.current.endpoints = L.layerGroup().addTo(map);
     mapRef.current = map;
+
+    let cancelled = false;
+    loadHeatPlugin().then(() => {
+      if (cancelled || !mapRef.current || typeof L.heatLayer !== "function") return;
+      layersRef.current.heat = L.heatLayer([], {
+        radius: 38,
+        blur: 24,
+        maxZoom: 9,
+        max: 1.0,
+        gradient: HEAT_GRADIENT,
+      }).addTo(map);
+      setHeatReady(true);
+    });
+
     return () => {
+      cancelled = true;
       map.remove();
       mapRef.current = null;
     };
@@ -118,21 +139,23 @@ export default function MapView({ routes, selectedId, sliderHour, meta, onSelect
   // restyle existing data (no refetch), so interaction stays smooth.
   useEffect(() => {
     const { checkpoints: checkpointLayer, heat } = layersRef.current;
-    if (!checkpointLayer || !heat) return;
+    if (!checkpointLayer) return;
     checkpointLayer.clearLayers();
 
     const route = routes.find((r) => r.id === selectedId) || routes[0];
     if (!route) {
-      heat.setLatLngs([]);
+      heat?.setLatLngs([]);
       return;
     }
 
-    const heatPoints = route.checkpoints.map((cp) => [
-      cp.lat,
-      cp.lng,
-      heatIntensity(checkpointScore(cp, sliderHour)),
-    ]);
-    heat.setLatLngs(heatPoints);
+    if (heat) {
+      const heatPoints = route.checkpoints.map((cp) => [
+        cp.lat,
+        cp.lng,
+        heatIntensity(checkpointScore(cp, sliderHour)),
+      ]);
+      heat.setLatLngs(heatPoints);
+    }
 
     route.checkpoints.forEach((cp) => {
       const score = checkpointScore(cp, sliderHour);
@@ -146,7 +169,7 @@ export default function MapView({ routes, selectedId, sliderHour, meta, onSelect
         .bindPopup(popupHtml(cp, sliderHour))
         .addTo(checkpointLayer);
     });
-  }, [routes, selectedId, sliderHour]);
+  }, [routes, selectedId, sliderHour, heatReady]);
 
   return (
     <div className="map-wrap">
