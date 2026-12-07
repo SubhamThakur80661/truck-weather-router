@@ -10,6 +10,18 @@ arrival time there**, scores weather risk per checkpoint, recommends the
 safest route, and shows everything on a map with a 0–48 hour forecast
 heatmap slider.
 
+## Live deployment
+
+- **App:** https://truck-weather-router-nu.vercel.app (Vercel, root `frontend/`)
+- **API:** https://truck-weather-router-api-z77m.onrender.com (Render free tier;
+  first request after idle may take ~30–60 s to wake)
+  - Health: `GET /api/health/` → `{"status": "ok"}`
+  - Plan: `POST /api/plan-route/`
+
+Deployment config lives in the repo: `render.yaml` provisions the Django API
+on Render (gunicorn, `DJANGO_DEBUG=false`, generated `SECRET_KEY`), and the
+Vercel project builds `frontend/` with `VITE_API_URL` pointing at the API.
+
 ## Architecture
 
 ```
