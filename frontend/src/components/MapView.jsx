@@ -101,6 +101,10 @@ export default function MapView({ routes, selectedId, sliderHour, meta, onSelect
     });
 
     if (meta) {
+      const esc = (s) =>
+        String(s ?? "").replace(/[&<>"']/g, (c) => ({
+          "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+        }[c]));
       const addEndpoint = (place, label) => {
         L.circleMarker([place.lat, place.lng], {
           radius: 7,
@@ -109,7 +113,7 @@ export default function MapView({ routes, selectedId, sliderHour, meta, onSelect
           fillColor: "#fff",
           fillOpacity: 1,
         })
-          .bindPopup(`<strong>${label}</strong><br/>${place.name}`)
+          .bindPopup(`<strong>${esc(label)}</strong><br/>${esc(place.name)}`)
           .addTo(endpoints);
       };
       addEndpoint(meta.origin, "Origin");

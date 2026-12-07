@@ -1,8 +1,21 @@
-"""Minimal CORS middleware so the Vite dev server can call the API.
+"""Minimal CORS middleware so the frontend can call the API.
 
-Deliberately tiny (no extra dependency): allows any origin for this local
-assessment app. A production deployment should restrict origins.
+Deliberately tiny (no extra dependency). Origins are allowlisted:
+the deployed Vercel frontend plus local Vite dev servers by default,
+overridable via the CORS_ALLOWED_ORIGINS env var (comma-separated).
+No credentials are allowed; the API is anonymous by design.
 """
+import os
+
+_DEFAULT_ORIGINS = (
+    "https://truck-weather-router-nu.vercel.app,"
+    "http://localhost:5173,http://127.0.0.1:5173"
+)
+
+
+def _allowed_origins():
+    raw = os.environ.get("CORS_ALLOWED_ORIGINS", _DEFAULT_ORIGINS)
+    return {o.strip() for o in raw.split(",") if o.strip()}
 
 
 class CorsMiddleware:
@@ -16,7 +29,10 @@ class CorsMiddleware:
             response = HttpResponse()
         else:
             response = self.get_response(request)
-        response["Access-Control-Allow-Origin"] = "*"
-        response["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-        response["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+        origin = request.headers.get("Origin", "")
+        if origin and origin in _allowed_origins():
+            response["Access-Control-Allow-Origin"] = origin
+            response["Vary"] = "Origin"
+            response["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+            response["Access-Control-Allow-Headers"] = "Content-Type"
         return response
