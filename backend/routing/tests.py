@@ -360,3 +360,41 @@ class PlanRouteApiTests(TestCase):
         response = self.client.get("/api/health/")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"status": "ok"})
+
+
+class ProviderFallbackTests(SimpleTestCase):
+    """Free public endpoints rate-limit shared IPs; fallbacks must engage."""
+
+    def test_polyline6_decode(self):
+        # (38.5, -120.2) encoded with the standard algorithm at precision 6.
+        points = services._decode_polyline6("_izlhA~rlgdF")
+        self.assertEqual(len(points), 1)
+        self.assertAlmostEqual(points[0][0], 38.5, places=5)
+        self.assertAlmostEqual(points[0][1], -120.2, places=5)
+
+    def test_valhalla_fallback_when_osrm_fails(self):
+        origin = {"name": "A", "lat": 32.78, "lng": -96.80}
+        destination = {"name": "B", "lat": 41.88, "lng": -87.62}
+        fake = [
+            {"distance_miles": 960.0, "duration_seconds": 60000, "geometry": [[32.78, -96.80], [41.88, -87.62]]},
+            {"distance_miles": 990.0, "duration_seconds": 62000, "geometry": [[32.78, -96.80], [41.88, -87.62]]},
+        ]
+        with patch.object(services, "_osrm_request", side_effect=services.RoutingError("429")), patch.object(
+            services, "_valhalla_routes", return_value=fake
+        ):
+            routes = services.get_routes(origin, destination)
+        self.assertEqual(len(routes), 2)
+        self.assertEqual(routes[0]["distance_miles"], 960.0)
+
+    def test_photon_fallback_when_nominatim_unavailable(self):
+        services._geocode_cache.pop("fallback town", None)
+        with patch.object(
+            services, "_nominatim_place", side_effect=services._ServiceUnavailable("403")
+        ), patch.object(
+            services,
+            "_photon_place",
+            return_value={"name": "Fallback Town", "lat": 1.0, "lng": 2.0},
+        ):
+            place = services.geocode("Fallback Town")
+        self.assertEqual(place["name"], "Fallback Town")
+        services._geocode_cache.pop("fallback town", None)

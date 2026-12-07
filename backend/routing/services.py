@@ -1,10 +1,14 @@
-"""External service clients: Nominatim geocoding, OSRM routing, Open-Meteo weather.
+"""External service clients: geocoding, routing, weather.
 
-All three services are free and need no API key. Network access is isolated
-in this module so the rest of the app (and the tests) can mock it cleanly.
+Primary services are free and need no API key (Nominatim, OSRM, Open-Meteo).
+Because free public endpoints rate-limit shared/datacenter IPs, geocoding
+falls back to Photon and routing falls back to Valhalla when the primary
+service fails or rate-limits. Network access is isolated in this module so
+the rest of the app (and the tests) can mock it cleanly.
 """
 
 import math
+import random
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -16,10 +20,13 @@ from .geo import haversine_miles
 
 USER_AGENT = "TruckWeatherRouter/1.0 (take-home assessment project)"
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
+PHOTON_URL = "https://photon.komoot.io/api/"
 OSRM_URL = "https://router.project-osrm.org/route/v1/driving"
+VALHALLA_URL = "https://valhalla1.openstreetmap.de/route"
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 HTTP_TIMEOUT = 20
 METERS_PER_MILE = 1609.344
+KM_PER_MILE = 1.609344
 
 
 class GeocodeError(Exception):
@@ -42,12 +49,30 @@ _geocode_cache = {}
 _last_geocode_call = 0.0
 
 
+class _ServiceUnavailable(Exception):
+    """Internal: primary service failed; try the fallback provider."""
+
+
 def geocode(query):
-    """Resolve a place name to {name, lat, lng}. Results are cached in memory."""
+    """Resolve a place name to {name, lat, lng}. Results are cached in memory.
+
+    Nominatim is primary; Photon is the fallback when Nominatim errors or
+    rate-limits (its public endpoint restricts datacenter IPs).
+    """
     key = query.strip().lower()
     if key in _geocode_cache:
         return _geocode_cache[key]
 
+    try:
+        place = _nominatim_place(query)
+    except _ServiceUnavailable:
+        place = _photon_place(query)
+
+    _geocode_cache[key] = place
+    return place
+
+
+def _nominatim_place(query):
     # Nominatim usage policy: at most 1 request/second.
     global _last_geocode_call
     wait = 1.1 - (time.monotonic() - _last_geocode_call)
@@ -62,21 +87,45 @@ def geocode(query):
             headers={"User-Agent": USER_AGENT},
             timeout=HTTP_TIMEOUT,
         )
-        response.raise_for_status()
+        if response.status_code != 200:
+            raise _ServiceUnavailable(f"Nominatim HTTP {response.status_code}")
         results = response.json()
+    except _ServiceUnavailable:
+        raise
     except (requests.RequestException, ValueError) as exc:
-        raise GeocodeError(f"Geocoding service error for '{query}'.") from exc
+        raise _ServiceUnavailable(str(exc)) from exc
 
     if not results:
         raise GeocodeError(f"Could not find a location for '{query}'.")
     top = results[0]
-    place = {
+    return {
         "name": top.get("display_name", query),
         "lat": float(top["lat"]),
         "lng": float(top["lon"]),
     }
-    _geocode_cache[key] = place
-    return place
+
+
+def _photon_place(query):
+    try:
+        response = requests.get(
+            PHOTON_URL,
+            params={"q": query, "limit": 1},
+            headers={"User-Agent": USER_AGENT},
+            timeout=HTTP_TIMEOUT,
+        )
+        response.raise_for_status()
+        features = (response.json() or {}).get("features") or []
+    except (requests.RequestException, ValueError) as exc:
+        raise GeocodeError(f"Geocoding service error for '{query}'.") from exc
+
+    if not features:
+        raise GeocodeError(f"Could not find a location for '{query}'.")
+    feature = features[0]
+    lng, lat = feature["geometry"]["coordinates"]
+    props = feature.get("properties") or {}
+    name_parts = [props.get("name"), props.get("city"), props.get("state"), props.get("country")]
+    name = ", ".join(part for part in name_parts if part) or query
+    return {"name": name, "lat": float(lat), "lng": float(lng)}
 
 
 # ---------------------------------------------------------------------------
@@ -85,13 +134,17 @@ def geocode(query):
 
 
 def _get_with_retry(url, params, error):
-    """GET JSON with one retry on transient failures (network errors, 5xx).
+    """GET JSON with backoff retries on transient failures.
 
-    Client errors (4xx) fail fast; 429 gets a clear rate-limit message.
+    Rate limits (429) and server errors (5xx) retry up to 3 more times with
+    growing, jittered sleeps — free public endpoints throttle shared IPs in
+    bursts, and a short wait usually clears it. Other 4xx fail fast.
     ``error`` is the exception instance to raise on final failure.
     """
+    backoff = [2.0, 5.0, 10.0]
     last_error = None
-    for attempt in range(2):
+    rate_limited = False
+    for attempt in range(4):
         try:
             response = requests.get(
                 url,
@@ -101,23 +154,32 @@ def _get_with_retry(url, params, error):
             )
         except requests.RequestException as exc:
             last_error = exc
-            if attempt == 0:
-                time.sleep(1.5)
+            if attempt < 3:
+                time.sleep(backoff[attempt] + random.uniform(0, 1))
                 continue
             break
         if response.status_code == 429:
-            raise error.__class__(
-                "Upstream rate limit reached; please try again in a few minutes."
-            )
-        if response.status_code >= 500 and attempt == 0:
-            time.sleep(1.5)
-            continue
+            rate_limited = True
+            if attempt < 3:
+                time.sleep(backoff[attempt] + random.uniform(0, 1))
+                continue
+            break
+        if response.status_code >= 500:
+            if attempt < 3:
+                time.sleep(backoff[attempt] + random.uniform(0, 1))
+                continue
+            last_error = requests.HTTPError(f"HTTP {response.status_code}")
+            break
         try:
             response.raise_for_status()
             return response.json()
         except (requests.RequestException, ValueError) as exc:
             last_error = exc
             break
+    if rate_limited:
+        raise error.__class__(
+            "Upstream rate limit reached; please try again in a few minutes."
+        )
     raise error from last_error
 
 
@@ -196,12 +258,107 @@ def _via_point_variants(origin, destination, base_route):
     return variants
 
 
+def _decode_polyline6(shape):
+    """Decode a Valhalla encoded polyline (precision 6) to [[lat, lng], ...]."""
+    coordinates = []
+    index = 0
+    lat = 0
+    lng = 0
+    while index < len(shape):
+        for is_lat in (True, False):
+            shift = 0
+            value = 0
+            while True:
+                byte = ord(shape[index]) - 63
+                index += 1
+                value |= (byte & 0x1F) << shift
+                shift += 5
+                if byte < 0x20:
+                    break
+            delta = ~(value >> 1) if value & 1 else value >> 1
+            if is_lat:
+                lat += delta
+            else:
+                lng += delta
+        coordinates.append([lat / 1e6, lng / 1e6])
+    return coordinates
+
+
+def _valhalla_routes(origin, destination):
+    """Fallback routing via the public Valhalla demo (free, no key).
+
+    Returns normalised routes (primary + up to 2 alternates).
+    """
+    payload = {
+        "locations": [
+            {"lat": origin["lat"], "lon": origin["lng"]},
+            {"lat": destination["lat"], "lon": destination["lng"]},
+        ],
+        "costing": "auto",
+        "alternates": 2,
+        "directions_options": {"units": "miles"},
+    }
+    try:
+        response = requests.post(
+            VALHALLA_URL,
+            json=payload,
+            headers={"User-Agent": USER_AGENT},
+            timeout=HTTP_TIMEOUT,
+        )
+        response.raise_for_status()
+        data = response.json()
+    except (requests.RequestException, ValueError) as exc:
+        raise RoutingError("Routing service request failed.") from exc
+
+    trips = []
+    if data.get("trip"):
+        trips.append(data["trip"])
+    for alternate in data.get("alternates") or []:
+        if alternate.get("trip"):
+            trips.append(alternate["trip"])
+    if not trips:
+        raise RoutingError("No driving route found between these locations.")
+
+    routes = []
+    for trip in trips:
+        legs = trip.get("legs") or []
+        if not legs:
+            continue
+        geometry = []
+        for leg in legs:
+            points = _decode_polyline6(leg.get("shape") or "")
+            geometry.extend(points[1:] if geometry else points)
+        summary = trip.get("summary") or {}
+        routes.append(
+            {
+                "distance_miles": float(summary.get("length") or 0),
+                "duration_seconds": float(summary.get("time") or 0),
+                "geometry": geometry,
+            }
+        )
+    if not routes:
+        raise RoutingError("No driving route found between these locations.")
+    return routes
+
+
 def get_routes(origin, destination):
-    """Return up to 3 distinct routes between two geocoded places."""
-    raw_routes = _osrm_request(
-        [(origin["lat"], origin["lng"]), (destination["lat"], destination["lng"])],
-        alternatives=3,
-    )
+    """Return up to 3 distinct routes between two geocoded places.
+
+    OSRM is primary (alternatives + via-point variants); Valhalla is the
+    fallback when OSRM fails or rate-limits.
+    """
+    try:
+        raw_routes = _osrm_request(
+            [(origin["lat"], origin["lng"]), (destination["lat"], destination["lng"])],
+            alternatives=3,
+        )
+    except RoutingError:
+        routes = []
+        for route in _valhalla_routes(origin, destination):
+            if not _is_duplicate(route, routes):
+                routes.append(route)
+        return routes[:3]
+
     routes = []
     for raw in raw_routes:
         route = _normalise_route(raw)
