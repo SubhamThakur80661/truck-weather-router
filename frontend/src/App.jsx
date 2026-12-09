@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { planRoute } from "./api";
 import CheckpointList from "./components/CheckpointList";
@@ -6,6 +6,7 @@ import MapView from "./components/MapView";
 import ErrorBoundary from "./components/ErrorBoundary";
 import RouteCards from "./components/RouteCards";
 import RouteForm from "./components/RouteForm";
+import { RISK_LEVELS } from "./risk";
 
 function defaultDeparture() {
   const date = new Date(Date.now() + 60 * 60 * 1000);
@@ -17,8 +18,12 @@ function defaultDeparture() {
 
 export default function App() {
   const [form, setForm] = useState({
-    origin: "Dallas, TX",
-    destination: "Chicago, IL",
+    // Default demo trip: Denver → Salt Lake City. Live forecast check
+    // (2026-12-09) showed genuine differentiation here — the fastest route
+    // crosses 30+ mph mountain wind (Moderate) while the recommended route
+    // stays all-Low — unlike Dallas→Chicago, which was calm on every route.
+    origin: "Denver, CO",
+    destination: "Salt Lake City, UT",
     departure: defaultDeparture(),
     loadWeightLb: 35000,
     intervalMiles: 25,
@@ -30,6 +35,14 @@ export default function App() {
   const [sliderHour, setSliderHour] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
+  const resultsRef = useRef(null);
+
+  // Bring fresh results into view so the checkpoint table is never hunted for.
+  useEffect(() => {
+    if (result && resultsRef.current) {
+      resultsRef.current.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }, [result]);
 
   const routes = result?.routes ?? [];
   const selectedRoute = routes.find((r) => r.id === selectedId) ?? routes[0] ?? null;
@@ -85,13 +98,50 @@ export default function App() {
           {error && <div className="error-banner">{error}</div>}
 
           {result && (
-            <>
+            <div ref={resultsRef} className={`results${loading ? " results-loading" : ""}`}>
+              {loading && <div className="loading-banner">Planning routes… sampling weather at every checkpoint.</div>}
               {result.meta.notes.map((note) => (
                 <div key={note} className="note-banner">
                   {note}
                 </div>
               ))}
               <RouteCards routes={routes} selectedId={selectedRoute?.id} onSelect={setSelectedId} sliderHour={sliderHour} />
+
+              <details className="risk-details">
+                <summary>How the risk score works</summary>
+                <p>
+                  Every checkpoint is scored 1 (Low) to 5 (No Travel) — the worst of its wind, rain
+                  and snow bands. Heavier loads tighten the wind bands (see the form note).
+                </p>
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Score</th>
+                      <th>Wind</th>
+                      <th>Rain</th>
+                      <th>Snow</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {RISK_LEVELS.map((level) => (
+                      <tr key={level.score}>
+                        <td>
+                          <span className="risk-dot" style={{ backgroundColor: level.color }} />
+                          {level.score} · {level.name}
+                        </td>
+                        <td>{level.wind}</td>
+                        <td>{level.rain}</td>
+                        <td>{level.snow}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                <p>
+                  “Severe miles” counts road miles scored Severe or No Travel; “high-risk miles”
+                  counts miles scored High. Routes rank by fewest severe miles, then fewest high
+                  miles, then lowest average risk, then shortest drive time.
+                </p>
+              </details>
 
               <div className="slider-panel">
                 <div className="slider-head">
@@ -114,7 +164,7 @@ export default function App() {
               </div>
 
               <CheckpointList route={selectedRoute} sliderHour={sliderHour} />
-            </>
+            </div>
           )}
 
           {!result && !error && (

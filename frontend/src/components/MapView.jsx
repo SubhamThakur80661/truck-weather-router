@@ -46,12 +46,22 @@ export default function MapView({ routes, selectedId, sliderHour, meta, onSelect
   const containerRef = useRef(null);
   const mapRef = useRef(null);
   const layersRef = useRef({ routes: null, checkpoints: null, heat: null, endpoints: null });
+  const boundsRef = useRef(null);
+  // Checkpoint (by distance) whose popup is open, so slider moves can
+  // refresh its values in place instead of closing it.
+  const openCheckpointRef = useRef(null);
+  const markersRef = useRef(new Map());
   const [heatReady, setHeatReady] = useState(false);
 
   // Initialise the map once; add the heat layer when its plugin arrives.
   useEffect(() => {
     if (mapRef.current) return;
-    const map = L.map(containerRef.current, { renderer: L.canvas() }).setView([39.5, -98.35], 4);
+    const map = L.map(containerRef.current, {
+      renderer: L.canvas(),
+      minZoom: 4,
+      maxBounds: L.latLngBounds([15, -170], [72, -50]),
+      maxBoundsViscosity: 0.8,
+    }).setView([39.5, -98.35], 4);
     L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
       maxZoom: 18,
       attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
@@ -124,6 +134,7 @@ export default function MapView({ routes, selectedId, sliderHour, meta, onSelect
     }
 
     map.fitBounds(bounds.pad(0.08));
+    boundsRef.current = bounds.pad(0.08);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [routes]);
 
@@ -148,6 +159,7 @@ export default function MapView({ routes, selectedId, sliderHour, meta, onSelect
     const { checkpoints: checkpointLayer, heat } = layersRef.current;
     if (!checkpointLayer) return;
     checkpointLayer.clearLayers();
+    markersRef.current.clear();
 
     const route = routes.find((r) => r.id === selectedId) || routes[0];
     if (!route) {
@@ -166,7 +178,7 @@ export default function MapView({ routes, selectedId, sliderHour, meta, onSelect
 
     route.checkpoints.forEach((cp) => {
       const score = checkpointScore(cp, sliderHour);
-      L.circleMarker([cp.lat, cp.lng], {
+      const marker = L.circleMarker([cp.lat, cp.lng], {
         radius: 6,
         color: "#ffffff",
         weight: 1.5,
@@ -175,18 +187,43 @@ export default function MapView({ routes, selectedId, sliderHour, meta, onSelect
       })
         .bindPopup(popupHtml(cp, sliderHour))
         .addTo(checkpointLayer);
+      marker.on("popupopen", () => {
+        openCheckpointRef.current = cp.distance_miles;
+      });
+      marker.on("popupclose", () => {
+        if (openCheckpointRef.current === cp.distance_miles) openCheckpointRef.current = null;
+      });
+      markersRef.current.set(cp.distance_miles, marker);
     });
+
+    // If a popup was open before the redraw (e.g. slider move), reopen it
+    // on the refreshed marker so its values update instead of vanishing.
+    if (openCheckpointRef.current !== null) {
+      const reopened = markersRef.current.get(openCheckpointRef.current);
+      if (reopened) reopened.openPopup();
+    }
   }, [routes, selectedId, sliderHour, heatReady]);
+
+  function fitRoute() {
+    if (mapRef.current && boundsRef.current) {
+      mapRef.current.fitBounds(boundsRef.current);
+    }
+  }
 
   return (
     <div className="map-wrap">
       <div ref={containerRef} className="map" />
+      {routes.length > 0 && (
+        <button type="button" className="fit-button" onClick={fitRoute}>
+          Fit route
+        </button>
+      )}
       <div className="map-legend">
-        <strong>Weather risk</strong>
+        <strong>Weather risk (1–5)</strong>
         {RISK_LEVELS.map((level) => (
           <div key={level.score} className="legend-row">
             <span className="risk-dot" style={{ backgroundColor: level.color }} />
-            {level.name}
+            {level.score} · {level.name}
           </div>
         ))}
         <div className="legend-note">Heatmap + markers follow the forecast slider.</div>

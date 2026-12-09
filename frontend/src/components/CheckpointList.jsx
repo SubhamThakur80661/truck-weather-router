@@ -1,4 +1,4 @@
-import { checkpointAt, formatEta, riskColor, riskName } from "../risk";
+import { checkpointAt, formatEta, riskColor, riskName, worstCheckpoint } from "../risk";
 
 /**
  * Scrollable checkpoint table for the selected route. Weather values and
@@ -7,12 +7,22 @@ import { checkpointAt, formatEta, riskColor, riskName } from "../risk";
  */
 export default function CheckpointList({ route, sliderHour }) {
   if (!route) return null;
+  const worst = worstCheckpoint(route, sliderHour);
   return (
-    <div className="checkpoint-list">
+    <div className="checkpoint-list" id="checkpoint-list">
       <h3>
         Route {route.id} checkpoints
         {sliderHour !== null && <span className="checkpoint-mode"> — weather at +{sliderHour}h forecast</span>}
       </h3>
+      {worst && (
+        <p className="worst-callout">
+          Worst weather: <strong>mile {worst.cp.distance_miles.toFixed(0)}</strong> —{" "}
+          <span className="risk-dot" style={{ backgroundColor: riskColor(worst.at.score) }} />
+          <strong>{riskName(worst.at.score)}</strong> (wind {worst.at.wind_mph.toFixed(0)} mph, rain{" "}
+          {worst.at.rain_in_hr.toFixed(2)}″/h, snow {worst.at.snow_in_hr.toFixed(1)}″/h)
+          {sliderHour === null ? ` at ETA ${formatEta(worst.cp.eta_iso)}` : ` at +${sliderHour}h`}.
+        </p>
+      )}
       <table>
         <thead>
           <tr>
@@ -43,6 +53,10 @@ export default function CheckpointList({ route, sliderHour }) {
           })}
         </tbody>
       </table>
+      <p className="eta-note">
+        ETAs spread the routing engine's total drive time evenly along the route (steady highway
+        pace). Rest breaks, fuel stops and traffic are not included — add your own stops on top.
+      </p>
     </div>
   );
 }

@@ -1,11 +1,11 @@
 /** Risk level presentation helpers (scores 1..5 mirror the backend). */
 
 export const RISK_LEVELS = [
-  { score: 1, name: "Low", color: "#2e9e5b" },
-  { score: 2, name: "Moderate", color: "#d9b81c" },
-  { score: 3, name: "High", color: "#e67e22" },
-  { score: 4, name: "Severe", color: "#d43d2a" },
-  { score: 5, name: "No Travel", color: "#7b1fa2" },
+  { score: 1, name: "Low", color: "#2e9e5b", wind: "< 25 mph", rain: "< 0.10″/h", snow: "< 0.5″/h" },
+  { score: 2, name: "Moderate", color: "#d9b81c", wind: "25–34 mph", rain: "0.10–0.25″/h", snow: "0.5–1.0″/h" },
+  { score: 3, name: "High", color: "#e67e22", wind: "35–44 mph", rain: "0.25–0.50″/h", snow: "1.0–2.0″/h" },
+  { score: 4, name: "Severe", color: "#d43d2a", wind: "45–54 mph", rain: "0.50–1.00″/h", snow: "2.0–3.0″/h" },
+  { score: 5, name: "No Travel", color: "#7b1fa2", wind: "≥ 55 mph", rain: "> 1.00″/h", snow: "> 3.0″/h" },
 ];
 
 export function riskColor(score) {
@@ -104,4 +104,89 @@ export function formatEta(iso) {
     hour: "numeric",
     minute: "2-digit",
   });
+}
+
+/**
+ * Plain-language one-liner for a route card, derived only from its summary
+ * figures. Driver-simple: what the weather does to this trip, in words.
+ */
+export function routeVerdict(s) {
+  if (s.severe_miles > 0) {
+    return `${s.severe_miles.toFixed(1)} miles of severe weather — expect delays or a stop.`;
+  }
+  if (s.high_miles > 0) {
+    return `${s.high_miles.toFixed(1)} miles of high-risk weather — drive with care there.`;
+  }
+  if (s.max_risk_score >= 2) {
+    return "No high-risk weather; some moderate stretches.";
+  }
+  return "Clear of bad weather the whole way.";
+}
+
+/**
+ * Full recommendation explanation, computed from every route's ETA summary
+ * so the card can defend the pick — including when the winner is longer
+ * but faster. Mirrors the backend's preference order: fewest severe miles,
+ * then fewest high miles, then lowest average risk, then shortest time.
+ * Returns null when there is nothing to explain (single route).
+ */
+export function explainRecommendation(routes) {
+  const winner = routes.find((r) => r.recommended);
+  if (!winner || routes.length < 2) return null;
+  const others = routes.filter((r) => r.id !== winner.id);
+  const w = winner.summary;
+  const parts = [];
+
+  const minSevere = Math.min(...others.map((r) => r.summary.severe_miles));
+  const minHigh = Math.min(...others.map((r) => r.summary.high_miles));
+  const minAvg = Math.min(...others.map((r) => r.summary.avg_risk));
+  const minTime = Math.min(...others.map((r) => r.summary.duration_seconds));
+  const minDist = Math.min(...others.map((r) => r.summary.distance_miles));
+
+  if (w.severe_miles < minSevere) {
+    parts.push(
+      `Safest first: ${w.severe_miles.toFixed(1)} severe-weather miles vs ${minSevere.toFixed(1)} on the next-safest route.`
+    );
+  } else if (w.high_miles < minHigh) {
+    parts.push(
+      `Same severe-weather miles as the alternatives, but fewer high-risk miles (${w.high_miles.toFixed(1)} vs ${minHigh.toFixed(1)}).`
+    );
+  } else if (w.avg_risk < minAvg) {
+    parts.push(
+      `Same severe/high-risk miles, but the lowest average risk (${w.avg_risk.toFixed(2)} of 5 vs ${minAvg.toFixed(2)}).`
+    );
+  } else {
+    parts.push("Weather risk is equal on every route, so the tie-break is travel time.");
+  }
+
+  if (w.duration_seconds <= minTime) {
+    parts.push(`It is also the fastest drive (${formatDuration(w.duration_seconds)}).`);
+  } else {
+    parts.push(
+      `It takes ${formatDuration(w.duration_seconds - minTime)} longer than the fastest route — the safer weather is worth it.`
+    );
+  }
+
+  if (w.distance_miles > minDist) {
+    parts.push(
+      `It runs ${(w.distance_miles - minDist).toFixed(1)} miles longer than the shortest route; distance alone does not decide — risk and time do.`
+    );
+  }
+  return parts.join(" ");
+}
+
+/** Worst checkpoint of a route at the slider hour (highest score, then wind). */
+export function worstCheckpoint(route, sliderHour) {
+  let worst = null;
+  route.checkpoints.forEach((cp) => {
+    const at = checkpointAt(cp, sliderHour);
+    if (
+      !worst ||
+      at.score > worst.at.score ||
+      (at.score === worst.at.score && at.wind_mph > worst.at.wind_mph)
+    ) {
+      worst = { cp, at };
+    }
+  });
+  return worst;
 }

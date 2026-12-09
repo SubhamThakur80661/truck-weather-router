@@ -11,14 +11,14 @@ export default function RouteForm({ form, onChange, onSubmit, loading }) {
     >
       <label>
         Origin
-        <input value={form.origin} onChange={update("origin")} placeholder="e.g. Dallas, TX" required />
+        <input value={form.origin} onChange={update("origin")} placeholder="e.g. Denver, CO" required />
       </label>
       <label>
         Destination
         <input
           value={form.destination}
           onChange={update("destination")}
-          placeholder="e.g. Chicago, IL"
+          placeholder="e.g. Salt Lake City, UT"
           required
         />
       </label>
