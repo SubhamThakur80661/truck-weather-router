@@ -49,7 +49,14 @@ export default function RouteForm({ form, onChange, onSubmit, loading }) {
         </label>
       </div>
       <button type="submit" className="primary-button" disabled={loading}>
-        {loading ? "Planning routes…" : "Plan routes"}
+        {loading ? (
+          <>
+            <span className="spinner" aria-hidden="true" />
+            Planning routes…
+          </>
+        ) : (
+          "Plan routes"
+        )}
       </button>
       <p className="form-hint">
         Heavier loads tighten wind limits: over 30,000 lb cannot travel in 45+ mph wind; over

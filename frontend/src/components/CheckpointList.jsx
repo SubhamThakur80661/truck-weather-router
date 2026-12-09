@@ -38,7 +38,7 @@ export default function CheckpointList({ route, sliderHour }) {
           {route.checkpoints.map((cp, index) => {
             const at = checkpointAt(cp, sliderHour);
             return (
-              <tr key={index}>
+              <tr key={index} style={{ animationDelay: `${Math.min(index, 14) * 28}ms` }}>
                 <td>{cp.distance_miles.toFixed(0)}</td>
                 <td>{formatEta(cp.eta_iso)}</td>
                 <td>{at.wind_mph.toFixed(0)} mph</td>

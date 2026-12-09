@@ -487,3 +487,296 @@ body {
     min-height: 420px;
   }
 }
+
+/* ===== Design/motion layer (2026-12-09 evening pass) =====
+   Three signatures: route draw-in (JS), risk colour morph, staggered
+   settle. Transform/opacity/fill only. Reduced-motion lands instantly. */
+
+:root {
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-soft: cubic-bezier(0.4, 0, 0.2, 1);
+  --dur-fast: 180ms;
+  --dur-med: 350ms;
+  --dur-slow: 600ms;
+  --ink: #10243e;
+  --accent: #1565c0;
+}
+
+/* Two-voice type: display voice gets tight tracking + tabular numerals */
+.app-header h1 {
+  letter-spacing: -0.02em;
+  font-size: 22px;
+}
+
+.header-eyebrow {
+  margin: 0 0 2px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: #7fa8d9;
+}
+
+.big-number,
+.checkpoint-list td,
+.route-card-stats {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Entrance: header + sidebar settle once on load (form stays usable —
+   transform/opacity only, pointer events untouched) */
+@keyframes settle-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.app-header {
+  animation: settle-in var(--dur-slow) var(--ease-out) both;
+}
+
+.sidebar > * {
+  animation: settle-in var(--dur-slow) var(--ease-out) both;
+}
+
+.sidebar > *:nth-child(2) {
+  animation-delay: 60ms;
+}
+
+.sidebar > *:nth-child(3) {
+  animation-delay: 120ms;
+}
+
+/* Results cascade: cards + panels stagger in on each new plan.
+   Remount is keyed by plan count in App.jsx so this replays per plan. */
+.route-card {
+  animation: settle-in 450ms var(--ease-out) both;
+  transition:
+    border-color var(--dur-fast) var(--ease-soft),
+    background-color var(--dur-fast) var(--ease-soft),
+    box-shadow var(--dur-med) var(--ease-soft),
+    transform var(--dur-fast) var(--ease-soft);
+}
+
+.route-card:hover {
+  transform: translateY(-1px);
+}
+
+.route-card.selected {
+  transform: translateY(-1px);
+}
+
+.route-card:active {
+  transform: translateY(0) scale(0.998);
+}
+
+.risk-details,
+.slider-panel,
+.checkpoint-list {
+  animation: settle-in 450ms var(--ease-out) both;
+}
+
+.risk-details {
+  animation-delay: 180ms;
+}
+
+.slider-panel {
+  animation-delay: 240ms;
+}
+
+.checkpoint-list {
+  animation-delay: 300ms;
+}
+
+/* Checkpoint rows cascade (delay capped in JS) */
+.checkpoint-list tbody tr {
+  animation: settle-in 350ms var(--ease-out) both;
+  transition: background-color var(--dur-med) var(--ease-soft);
+}
+
+.checkpoint-list tbody tr:hover {
+  background: #f2f7fc;
+}
+
+/* Risk colour morph: chips, dots and big numbers cross-fade on slider moves */
+.risk-chip,
+.risk-dot,
+.big-number {
+  transition:
+    background-color var(--dur-med) var(--ease-soft),
+    color var(--dur-med) var(--ease-soft);
+}
+
+.risk-chip {
+  box-shadow: inset 0 0 0 1px rgba(16, 36, 62, 0.12);
+}
+
+/* Leaflet SVG paths: smooth fill/stroke morphs (markers + polylines) */
+.leaflet-interactive {
+  transition:
+    fill var(--dur-med) var(--ease-soft),
+    stroke var(--dur-med) var(--ease-soft),
+    stroke-opacity var(--dur-med) var(--ease-soft),
+    stroke-width var(--dur-med) var(--ease-soft);
+}
+
+/* Loading: shimmer sweep across the map + animated banner bar */
+.map-loading-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 900;
+  pointer-events: none;
+  background: linear-gradient(
+    100deg,
+    rgba(21, 101, 192, 0) 30%,
+    rgba(21, 101, 192, 0.12) 50%,
+    rgba(21, 101, 192, 0) 70%
+  );
+  background-size: 200% 100%;
+  animation: shimmer-sweep 1.4s linear infinite;
+}
+
+@keyframes shimmer-sweep {
+  from {
+    background-position: 120% 0;
+  }
+  to {
+    background-position: -80% 0;
+  }
+}
+
+.loading-banner {
+  position: relative;
+  overflow: hidden;
+}
+
+.loading-banner::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 3px;
+  width: 40%;
+  background: var(--accent);
+  border-radius: 2px;
+  animation: loading-slide 1.2s var(--ease-soft) infinite;
+}
+
+@keyframes loading-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(280%);
+  }
+}
+
+/* Button spinner while planning */
+.primary-button .spinner {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  margin-right: 8px;
+  vertical-align: -2px;
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  border-top-color: #fff;
+  border-radius: 50%;
+  animation: spin 0.7s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Slider: accent + thumb feedback */
+.slider-panel input[type="range"] {
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.slider-label {
+  transition: color var(--dur-fast) var(--ease-soft);
+}
+
+/* Focus states: visible, consistent, recording-safe */
+.route-card:focus-visible,
+.primary-button:focus-visible,
+.fit-button:focus-visible,
+.link-button:focus-visible,
+.risk-details summary:focus-visible,
+.route-form input:focus-visible,
+.route-form select:focus-visible,
+.slider-panel input[type="range"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.route-form input,
+.route-form select {
+  transition:
+    border-color var(--dur-fast) var(--ease-soft),
+    box-shadow var(--dur-fast) var(--ease-soft);
+}
+
+.route-form input:focus,
+.route-form select:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(21, 101, 192, 0.15);
+}
+
+/* Legend polish */
+.map-legend {
+  backdrop-filter: blur(4px);
+}
+
+.legend-row .risk-dot {
+  box-shadow: inset 0 0 0 1px rgba(16, 36, 62, 0.15);
+}
+
+.fit-button {
+  transition:
+    background-color var(--dur-fast) var(--ease-soft),
+    transform var(--dur-fast) var(--ease-soft);
+}
+
+.fit-button:hover {
+  transform: translateY(-1px);
+}
+
+.fit-button:active {
+  transform: translateY(0);
+}
+
+/* Reduced motion: land on the final layout instantly */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+
+  .map-loading-overlay {
+    animation: none;
+    background: rgba(21, 101, 192, 0.06);
+  }
+
+  .loading-banner::after {
+    animation: none;
+    width: 100%;
+  }
+
+  .route-card:hover,
+  .route-card.selected,
+  .fit-button:hover {
+    transform: none;
+  }
+}

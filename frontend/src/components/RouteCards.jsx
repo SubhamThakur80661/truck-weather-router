@@ -1,4 +1,63 @@
+import { useEffect, useRef, useState } from "react";
+
 import { explainRecommendation, formatDuration, riskColor, routeVerdict, summaryAt } from "../risk";
+
+const REDUCED_MOTION =
+  typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+/**
+ * Counts from the previous value to the exact target once per change
+ * (motion library pattern 12). Lands on the real number; reduced-motion
+ * and first paint render the final value immediately.
+ */
+function useCountUp(target, durationMs = 700) {
+  const [value, setValue] = useState(target);
+  const fromRef = useRef(target);
+  const rafRef = useRef(null);
+
+  useEffect(() => {
+    if (REDUCED_MOTION) {
+      setValue(target);
+      fromRef.current = target;
+      return undefined;
+    }
+    const from = fromRef.current;
+    if (from === target) {
+      setValue(target);
+      return undefined;
+    }
+    const start = performance.now();
+    const tick = (now) => {
+      const t = Math.min(1, (now - start) / durationMs);
+      const eased = 1 - Math.pow(1 - t, 3);
+      const current = from + (target - from) * eased;
+      setValue(current);
+      fromRef.current = current;
+      if (t < 1) {
+        rafRef.current = requestAnimationFrame(tick);
+      } else {
+        setValue(target);
+        fromRef.current = target;
+      }
+    };
+    rafRef.current = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafRef.current);
+  }, [target, durationMs]);
+
+  return value;
+}
+
+function BigStat({ value, format, label, color }) {
+  const animated = useCountUp(value);
+  return (
+    <div className="big-stat">
+      <span className="big-number" style={color ? { color } : undefined}>
+        {format(animated)}
+      </span>
+      <span className="big-label">{label}</span>
+    </div>
+  );
+}
 
 function RiskChip({ level, score }) {
   return (
@@ -12,7 +71,7 @@ export default function RouteCards({ routes, selectedId, onSelect, sliderHour })
   const explanation = explainRecommendation(routes);
   return (
     <div className="route-cards">
-      {routes.map((route) => {
+      {routes.map((route, index) => {
         // Aggregates follow the forecast slider; the Recommended badge
         // stays ETA-based (it ranks the trip as actually driven).
         const s = summaryAt(route, sliderHour);
@@ -22,6 +81,7 @@ export default function RouteCards({ routes, selectedId, onSelect, sliderHour })
             key={route.id}
             type="button"
             className={`route-card${selected ? " selected" : ""}`}
+            style={{ animationDelay: `${index * 70}ms` }}
             onClick={() => onSelect(route.id)}
           >
             <div className="route-card-head">
@@ -31,22 +91,23 @@ export default function RouteCards({ routes, selectedId, onSelect, sliderHour })
             </div>
 
             <div className="route-card-big">
-              <div className="big-stat">
-                <span className="big-number" style={{ color: riskColor(4) }}>
-                  {s.severe_miles.toFixed(1)}
-                </span>
-                <span className="big-label">severe-weather miles</span>
-              </div>
-              <div className="big-stat">
-                <span className="big-number" style={{ color: riskColor(3) }}>
-                  {s.high_miles.toFixed(1)}
-                </span>
-                <span className="big-label">high-risk miles</span>
-              </div>
-              <div className="big-stat">
-                <span className="big-number">{formatDuration(s.duration_seconds)}</span>
-                <span className="big-label">drive time</span>
-              </div>
+              <BigStat
+                value={s.severe_miles}
+                format={(v) => v.toFixed(1)}
+                label="severe-weather miles"
+                color={riskColor(4)}
+              />
+              <BigStat
+                value={s.high_miles}
+                format={(v) => v.toFixed(1)}
+                label="high-risk miles"
+                color={riskColor(3)}
+              />
+              <BigStat
+                value={s.duration_seconds}
+                format={(v) => formatDuration(Math.round(v))}
+                label="drive time"
+              />
             </div>
 
             <p className="route-card-verdict">{routeVerdict(s)}</p>

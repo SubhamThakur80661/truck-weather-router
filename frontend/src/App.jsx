@@ -35,6 +35,9 @@ export default function App() {
   const [sliderHour, setSliderHour] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
+  // Incremented per successful plan; keying results on it replays the
+  // entrance cascade for each new answer (and only then).
+  const [planCount, setPlanCount] = useState(0);
   const resultsRef = useRef(null);
 
   // Bring fresh results into view so the checkpoint table is never hunted for.
@@ -76,6 +79,7 @@ export default function App() {
       setResult(data);
       setSelectedId(data.routes[0]?.id ?? null);
       setSliderHour(null);
+      setPlanCount((n) => n + 1);
     } catch (err) {
       setError(err.message);
       setResult(null);
@@ -87,6 +91,7 @@ export default function App() {
   return (
     <div className="app">
       <header className="app-header">
+        <p className="header-eyebrow">Mile-by-mile weather risk</p>
         <h1>Weather-Aware Truck Routing</h1>
         <p>Compare routes by the weather your truck will actually meet, mile by mile.</p>
       </header>
@@ -98,7 +103,7 @@ export default function App() {
           {error && <div className="error-banner">{error}</div>}
 
           {result && (
-            <div ref={resultsRef} className={`results${loading ? " results-loading" : ""}`}>
+            <div key={planCount} ref={resultsRef} className={`results${loading ? " results-loading" : ""}`}>
               {loading && <div className="loading-banner">Planning routes… sampling weather at every checkpoint.</div>}
               {result.meta.notes.map((note) => (
                 <div key={note} className="note-banner">
@@ -182,6 +187,7 @@ export default function App() {
               selectedId={selectedRoute?.id ?? null}
               sliderHour={sliderHour}
               meta={result?.meta ?? null}
+              loading={loading}
               onSelectRoute={setSelectedId}
             />
           </ErrorBoundary>
