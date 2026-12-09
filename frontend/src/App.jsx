@@ -2,13 +2,25 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import { planRoute } from "./api";
 import CheckpointList from "./components/CheckpointList";
+import CheckpointPanel from "./components/CheckpointPanel";
 import DepartureOptimizer from "./components/DepartureOptimizer";
 import MapView from "./components/MapView";
 import ErrorBoundary from "./components/ErrorBoundary";
 import RouteCards from "./components/RouteCards";
 import RouteForm from "./components/RouteForm";
 import TimelineScrubber from "./components/TimelineScrubber";
-import { RISK_LEVELS, rankingKey, summaryAt } from "./risk";
+import { RISK_LEVELS, formatDuration, formatEta, rankingKey, summaryAt } from "./risk";
+
+const LOADING_STAGES = [
+  { atMs: 0, label: "Resolving origin and destination…" },
+  { atMs: 2500, label: "Generating route alternatives…" },
+  { atMs: 5000, label: "Placing weather checkpoints…" },
+  { atMs: 8000, label: "Fetching checkpoint forecasts…" },
+  { atMs: 12000, label: "Scoring risk and ranking routes…" },
+];
+
+const REDUCED_MOTION =
+  typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 function defaultDeparture() {
   const date = new Date(Date.now() + 60 * 60 * 1000);
@@ -50,6 +62,13 @@ export default function App() {
   const [hoverRouteId, setHoverRouteId] = useState(null);
   const [highlightCheckpoint, setHighlightCheckpoint] = useState(null);
   const [focusCheckpoint, setFocusCheckpoint] = useState(null);
+  // Checkpoint (by distance_miles) shown in the detail panel, or null.
+  const [selectedCheckpoint, setSelectedCheckpoint] = useState(null);
+  // Forecast play/pause for the 48h slider. Never autoplays on load.
+  const [isPlaying, setIsPlaying] = useState(false);
+  // Loading progression stage index (advances by elapsed time).
+  const [loadingStage, setLoadingStage] = useState(0);
+  const loadingStartedRef = useRef(null);
   const focusNonceRef = useRef(0);
   const resultsRef = useRef(null);
 
@@ -68,11 +87,12 @@ export default function App() {
   const baseRoutes = result?.routes ?? [];
   const departureIso = result?.meta?.departure_datetime ?? null;
 
-  // Routes as viewed at the applied departure: summaries recomputed with
-  // shifted ETAs and the Recommended badge re-ranked for that departure.
-  // At offset 0 these are the server routes untouched.
+  // Routes as viewed at the applied departure: summaries ALWAYS
+  // recomputed from checkpoints (so No-Travel/Severe split and coverage
+  // are right against old and new backends) and the Recommended badge
+  // re-ranked with the No-Travel-first key for that departure.
   const routes = useMemo(() => {
-    if (!departureOffset || !departureIso) return baseRoutes;
+    if (!departureIso) return baseRoutes;
     const evaluated = baseRoutes.map((route) => ({
       ...route,
       summary: summaryAt(route, null, departureOffset, departureIso),
@@ -95,7 +115,78 @@ export default function App() {
   // the viewed departure, say so plainly instead of implying the
   // least-risk route is safe.
   const noSafeRoute =
-    routes.length > 0 && routes.every((route) => route.summary.severe_miles > 0);
+    routes.length > 0 &&
+    routes.every(
+      (route) => route.summary.severe_miles + (route.summary.no_travel_miles ?? 0) > 0
+    );
+
+  // KPI strip figures: selected route at the applied departure, ETA-view
+  // semantics (not the slider hour).
+  const kpiSummary = selectedRoute
+    ? summaryAt(selectedRoute, null, departureOffset, departureIso)
+    : null;
+  const kpiArrivalIso =
+    kpiSummary && departureIso
+      ? new Date(
+          Date.parse(departureIso) + departureOffset * 3600000 + kpiSummary.duration_seconds * 1000
+        ).toISOString()
+      : null;
+
+  // Forecast playback: advance the slider 1h per step until the end of
+  // the forecast window, then stop. Reduced-motion uses a slower step;
+  // playback is always user-initiated.
+  const maxSliderHour = 48 - departureOffset;
+  useEffect(() => {
+    if (!isPlaying) return undefined;
+    const stepMs = REDUCED_MOTION ? 1000 : 700;
+    const timer = setInterval(() => {
+      setSliderHour((current) => {
+        const next = (current ?? 0) + 1;
+        if (next >= maxSliderHour) {
+          setIsPlaying(false);
+          return maxSliderHour;
+        }
+        return next;
+      });
+    }, stepMs);
+    return () => clearInterval(timer);
+  }, [isPlaying, maxSliderHour]);
+
+  const playbackFinished = sliderHour !== null && sliderHour >= maxSliderHour;
+  const togglePlayback = () => {
+    if (isPlaying) {
+      setIsPlaying(false);
+      return;
+    }
+    if (sliderHour === null || playbackFinished) setSliderHour(0);
+    setIsPlaying(true);
+  };
+
+  // Loading progression: stages advance by elapsed time in pipeline
+  // order (no fake percentages); the last stage holds until done.
+  useEffect(() => {
+    if (!loading) {
+      loadingStartedRef.current = null;
+      setLoadingStage(0);
+      return undefined;
+    }
+    loadingStartedRef.current = Date.now();
+    setLoadingStage(0);
+    const timer = setInterval(() => {
+      const elapsed = Date.now() - (loadingStartedRef.current ?? Date.now());
+      let stage = 0;
+      LOADING_STAGES.forEach((s, i) => {
+        if (elapsed >= s.atMs) stage = i;
+      });
+      setLoadingStage(stage);
+    }, 250);
+    return () => clearInterval(timer);
+  }, [loading]);
+
+  // A route switch invalidates any checkpoint selection from the old route.
+  useEffect(() => {
+    setSelectedCheckpoint(null);
+  }, [selectedId]);
 
   const sliderLabel = useMemo(() => {
     if (!result) return null;
@@ -128,6 +219,8 @@ export default function App() {
       setResult(data);
       setSelectedId(data.routes[0]?.id ?? null);
       setSliderHour(null);
+      setIsPlaying(false);
+      setSelectedCheckpoint(null);
       setDepartureOffset(0);
       setFetchedAt(new Date());
       setPlanCount((n) => n + 1);
@@ -165,9 +258,28 @@ export default function App() {
 
           {error && <div className="error-banner">{error}</div>}
 
+          {loading && (
+            <div className="loading-stages" role="status" aria-label="Planning routes">
+              <ol>
+                {LOADING_STAGES.map((stage, index) => (
+                  <li
+                    key={stage.label}
+                    className={
+                      index < loadingStage ? "done" : index === loadingStage ? "active" : "pending"
+                    }
+                  >
+                    <span className="loading-stage-mark" aria-hidden="true">
+                      {index < loadingStage ? "✓" : index === loadingStage ? "●" : "○"}
+                    </span>
+                    {stage.label}
+                  </li>
+                ))}
+              </ol>
+            </div>
+          )}
+
           {result && (
             <div key={planCount} ref={resultsRef} className={`results${loading ? " results-loading" : ""}`}>
-              {loading && <div className="loading-banner">Planning routes… sampling weather at every checkpoint.</div>}
               {result.meta.notes.map((note) => (
                 <div key={note} className="note-banner">
                   {note}
@@ -205,6 +317,34 @@ export default function App() {
                   .
                 </div>
               )}
+              {selectedRoute && kpiSummary && (
+                <section className="kpi-strip" aria-label="Selected route summary">
+                  <span className="kpi-strip-label">Selected route — Route {selectedRoute.id}</span>
+                  <div className="kpi-strip-items">
+                    <span className="kpi-item">
+                      <strong>{kpiSummary.distance_miles.toFixed(1)} mi</strong>
+                      <span>Distance</span>
+                    </span>
+                    <span className="kpi-item">
+                      <strong>{formatDuration(kpiSummary.duration_seconds)}</strong>
+                      <span>Drive time</span>
+                    </span>
+                    <span className="kpi-item">
+                      <strong>{kpiArrivalIso ? formatEta(kpiArrivalIso) : "—"}</strong>
+                      <span>Arrival</span>
+                    </span>
+                    <span className="kpi-item">
+                      <strong>{(kpiSummary.elevated_pct ?? 0).toFixed(1)}%</strong>
+                      <span>Elevated-risk exposure</span>
+                    </span>
+                    <span className="kpi-item">
+                      <strong>{Math.round(kpiSummary.coverage_pct ?? 100)}%</strong>
+                      <span>Weather coverage</span>
+                    </span>
+                  </div>
+                </section>
+              )}
+
               <RouteCards routes={routes} selectedId={selectedRoute?.id} onSelect={setSelectedId} sliderHour={sliderHour} onHoverRoute={setHoverRouteId} departureOffset={departureOffset} departureIso={departureIso} />
 
               <DepartureOptimizer
@@ -214,6 +354,7 @@ export default function App() {
                 onApply={(offset) => {
                   setDepartureOffset(offset);
                   setSliderHour(null);
+                  setIsPlaying(false);
                 }}
               />
 
@@ -247,11 +388,13 @@ export default function App() {
                   </tbody>
                 </table>
                 <p>
-                  “Severe miles” counts road miles scored Severe or No Travel; “high-risk miles”
-                  counts miles scored High. Routes rank by fewest severe miles, then fewest high
-                  miles, then lowest average risk, then shortest drive time. If the forecast is
-                  missing for a checkpoint it shows as Unknown — never counted as safe, and in
-                  the ranking it counts as High risk.
+                  “No-Travel miles” counts road miles scored No Travel and “severe miles” counts
+                  Severe only — the two are never merged; “high-risk miles” counts miles scored
+                  High. Routes rank with a No Travel veto first (any No-Travel miles lose before
+                  anything else), then fewest severe miles, fewest high miles, lowest average
+                  risk, then shortest drive time. If the forecast is missing for a checkpoint it
+                  shows as Unknown — never counted as safe, and in the ranking it counts as High
+                  risk.
                 </p>
               </details>
 
@@ -259,25 +402,64 @@ export default function App() {
                 <div className="slider-head">
                   <strong>48-hour forecast</strong>
                   {sliderHour !== null && (
-                    <button type="button" className="link-button" onClick={() => setSliderHour(null)}>
+                    <button
+                      type="button"
+                      className="link-button"
+                      onClick={() => {
+                        setIsPlaying(false);
+                        setSliderHour(null);
+                      }}
+                    >
                       Back to ETA view
                     </button>
                   )}
                 </div>
-                <input
-                  type="range"
-                  min="0"
-                  max={48 - departureOffset}
-                  step="1"
-                  value={sliderHour ?? 0}
-                  aria-label="Forecast hour offset, 0 to 48 hours. Use arrow keys to step."
-                  onChange={(event) => setSliderHour(Number(event.target.value))}
-                />
+                <div className="slider-controls">
+                  <button
+                    type="button"
+                    className="play-button"
+                    onClick={togglePlayback}
+                    aria-pressed={isPlaying}
+                    aria-label={
+                      isPlaying
+                        ? "Pause forecast animation"
+                        : playbackFinished
+                          ? "Replay forecast animation"
+                          : "Play forecast animation"
+                    }
+                  >
+                    {isPlaying ? "Pause" : playbackFinished ? "Replay" : "Play"}
+                  </button>
+                  <input
+                    type="range"
+                    min="0"
+                    max={48 - departureOffset}
+                    step="1"
+                    value={sliderHour ?? 0}
+                    aria-label="Forecast hour offset, 0 to 48 hours. Use arrow keys to step."
+                    onChange={(event) => {
+                      setIsPlaying(false);
+                      setSliderHour(Number(event.target.value));
+                    }}
+                  />
+                </div>
                 <div className="slider-label">{sliderLabel}</div>
-                <TimelineScrubber route={selectedRoute} sliderHour={sliderHour} onFocusCheckpoint={focusOnCheckpoint} departureOffset={departureOffset} departureIso={departureIso} />
+                <TimelineScrubber route={selectedRoute} sliderHour={sliderHour} onFocusCheckpoint={focusOnCheckpoint} onSelectCheckpoint={setSelectedCheckpoint} departureOffset={departureOffset} departureIso={departureIso} />
               </div>
 
-              <CheckpointList route={selectedRoute} sliderHour={sliderHour} onHoverCheckpoint={setHighlightCheckpoint} onFocusCheckpoint={focusOnCheckpoint} departureOffset={departureOffset} departureIso={departureIso} />
+              <CheckpointPanel
+                route={selectedRoute}
+                selectedCheckpoint={selectedCheckpoint}
+                sliderHour={sliderHour}
+                departureOffset={departureOffset}
+                departureIso={departureIso}
+                loadWeightLb={result.meta.load_weight_lb}
+                weatherProvider={result.meta.weather_provider}
+                forecastFetchedAt={result.meta.forecast_fetched_at}
+                onClose={() => setSelectedCheckpoint(null)}
+              />
+
+              <CheckpointList route={selectedRoute} sliderHour={sliderHour} onHoverCheckpoint={setHighlightCheckpoint} onFocusCheckpoint={focusOnCheckpoint} onSelectCheckpoint={setSelectedCheckpoint} selectedCheckpoint={selectedCheckpoint} departureOffset={departureOffset} departureIso={departureIso} />
             </div>
           )}
 
@@ -298,6 +480,7 @@ export default function App() {
               meta={result?.meta ?? null}
               loading={loading}
               onSelectRoute={setSelectedId}
+              onSelectCheckpoint={setSelectedCheckpoint}
               hoverRouteId={hoverRouteId}
               highlightCheckpoint={highlightCheckpoint}
               focusCheckpoint={focusCheckpoint}

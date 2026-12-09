@@ -1,3 +1,5 @@
+import PlaceInput from "./PlaceInput";
+
 const INTERVALS = [10, 25, 50];
 
 function toLocalInput(date) {
@@ -34,18 +36,25 @@ export default function RouteForm({ form, onChange, onSubmit, loading }) {
       <div className="origin-destination">
         <label>
           Origin
-          <input value={form.origin} onChange={update("origin")} placeholder="e.g. Denver, CO" required />
+          <PlaceInput
+            value={form.origin}
+            onChange={(value) => onChange({ ...form, origin: value })}
+            placeholder="e.g. Denver, CO"
+            required
+            ariaLabel="Origin"
+          />
         </label>
         <button type="button" className="swap-button" onClick={swap} aria-label="Swap origin and destination" title="Swap origin and destination">
           <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M7 4a1 1 0 0 1 1 1v10.17l2.29-2.3a1 1 0 1 1 1.42 1.42l-4 4a1 1 0 0 1-1.42 0l-4-4A1 1 0 1 1 3.7 12.88L6 15.17V5a1 1 0 0 1 1-1zm10 16a1 1 0 0 1-1-1V8.83L13.7 11.12a1 1 0 1 1-1.42-1.42l4-4a1 1 0 0 1 1.42 0l4 4a1 1 0 1 1-1.42 1.42L18 8.83V19a1 1 0 0 1-1 1z" fill="currentColor" /></svg>
         </button>
         <label>
           Destination
-          <input
+          <PlaceInput
             value={form.destination}
-            onChange={update("destination")}
+            onChange={(value) => onChange({ ...form, destination: value })}
             placeholder="e.g. Salt Lake City, UT"
             required
+            ariaLabel="Destination"
           />
         </label>
       </div>

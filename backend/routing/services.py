@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 
 import requests
 
-from .geo import haversine_miles
+from .geo import cumulative_distances, haversine_miles, interpolate_at_distance
 
 logger = logging.getLogger(__name__)
 
@@ -197,7 +197,10 @@ def _osrm_request(coordinates, alternatives=1):
             "alternatives": alternatives,
             "overview": "full",
             "geometries": "geojson",
-            "steps": "false",
+            # Per-step distance/duration build the route's time_profile,
+            # so checkpoint ETAs follow real slow/fast stretches instead
+            # of assuming one constant average speed.
+            "steps": "true",
         },
         RoutingError("Routing service request failed."),
         attempts=2,  # Valhalla fallback engages sooner when OSRM throttles
@@ -208,18 +211,187 @@ def _osrm_request(coordinates, alternatives=1):
     return payload["routes"]
 
 
+def _finalise_time_profile(breakpoints, total_miles, duration_seconds):
+    """Clean cumulative breakpoints into a monotonic time_profile.
+
+    Starts at [0, 0], keeps cumulative maxima so distance and time never
+    step backwards, merges same-distance points, and ends exactly at the
+    route's total distance/duration. Returns None when there is no usable
+    per-step data (callers then omit the profile and ETAs fall back to
+    constant speed).
+    """
+    if not breakpoints or total_miles <= 0 or duration_seconds <= 0:
+        return None
+    profile = [[0.0, 0.0]]
+    for dist, secs in breakpoints:
+        dist = min(max(float(dist), profile[-1][0]), float(total_miles))
+        secs = min(max(float(secs), profile[-1][1]), float(duration_seconds))
+        if dist == profile[-1][0]:
+            profile[-1][1] = secs
+        else:
+            profile.append([dist, secs])
+    if profile[-1][0] < float(total_miles):
+        profile.append([float(total_miles), float(duration_seconds)])
+    else:
+        profile[-1] = [float(total_miles), float(duration_seconds)]
+    if len(profile) < 2:
+        return None
+    return profile
+
+
+def _osrm_time_profile(raw):
+    """Cumulative [distance_miles, seconds] breakpoints from OSRM steps."""
+    total_miles = raw["distance"] / METERS_PER_MILE
+    breakpoints = []
+    cum_miles = 0.0
+    cum_seconds = 0.0
+    for leg in raw.get("legs") or []:
+        for step in leg.get("steps") or []:
+            cum_miles += float(step.get("distance") or 0.0) / METERS_PER_MILE
+            cum_seconds += float(step.get("duration") or 0.0)
+            breakpoints.append((cum_miles, cum_seconds))
+    return _finalise_time_profile(breakpoints, total_miles, raw["duration"])
+
+
+def _valhalla_time_profile(legs, total_miles, duration_seconds):
+    """Cumulative breakpoints from Valhalla maneuvers (miles, seconds)."""
+    breakpoints = []
+    cum_miles = 0.0
+    cum_seconds = 0.0
+    for leg in legs or []:
+        for maneuver in leg.get("maneuvers") or []:
+            # The first maneuver often has length 0 (departure); the
+            # cumulative merge in _finalise_time_profile absorbs it.
+            cum_miles += float(maneuver.get("length") or 0.0)
+            cum_seconds += float(maneuver.get("time") or 0.0)
+            breakpoints.append((cum_miles, cum_seconds))
+    return _finalise_time_profile(breakpoints, total_miles, duration_seconds)
+
+
 def _normalise_route(raw):
-    """Convert an OSRM route into {distance_miles, duration_seconds, geometry}."""
+    """Convert an OSRM route into {distance_miles, duration_seconds, geometry}.
+
+    Adds ``time_profile`` (per-step cumulative breakpoints) when OSRM
+    returned step data; additive only.
+    """
     geometry = [[lat, lng] for lng, lat in raw["geometry"]["coordinates"]]
-    return {
+    route = {
         "distance_miles": raw["distance"] / METERS_PER_MILE,
         "duration_seconds": raw["duration"],
         "geometry": geometry,
     }
+    profile = _osrm_time_profile(raw)
+    if profile is not None:
+        route["time_profile"] = profile
+    return route
+
+
+def _geometry_of(route):
+    """Geometry list from a route dict (or a bare geometry list)."""
+    if isinstance(route, dict):
+        return route.get("geometry") or []
+    return route or []
+
+
+def _sample_by_distance(geometry, samples=100):
+    """``samples`` points evenly spaced by cumulative distance along a path."""
+    if not geometry:
+        return []
+    if len(geometry) == 1:
+        return [geometry[0]]
+    distances = cumulative_distances(geometry)
+    total = distances[-1]
+    if total <= 0:
+        return [geometry[0]]
+    return [
+        interpolate_at_distance(geometry, distances, total * i / (samples - 1))
+        for i in range(samples)
+    ]
+
+
+def _stride_sample(geometry, max_points=400):
+    """Stride-sample vertices down to at most ``max_points`` points."""
+    if len(geometry) <= max_points:
+        return geometry
+    step = math.ceil(len(geometry) / max_points)
+    sampled = geometry[::step]
+    if sampled[-1] != geometry[-1]:
+        sampled.append(geometry[-1])
+    return sampled
+
+
+def _point_to_segment_miles(lat, lng, a_lat, a_lng, b_lat, b_lng):
+    """Distance (miles) from a point to a lat/lng segment.
+
+    Computed in a local tangent-plane projection centred on the point
+    (x scaled by cos(lat)); accurate to well under a percent for the
+    segment lengths involved here.
+    """
+    cos_lat = math.cos(math.radians(lat))
+
+    def project(p_lat, p_lng):
+        return (
+            math.radians(p_lng - lng) * cos_lat * 3958.7613,
+            math.radians(p_lat - lat) * 3958.7613,
+        )
+
+    ax, ay = project(a_lat, a_lng)
+    bx, by = project(b_lat, b_lng)
+    dx, dy = bx - ax, by - ay
+    length_sq = dx * dx + dy * dy
+    if length_sq == 0:
+        return math.hypot(ax, ay)
+    t = max(0.0, min(1.0, -(ax * dx + ay * dy) / length_sq))
+    return math.hypot(ax + t * dx, ay + t * dy)
+
+
+def overlap_ratio(candidate, existing_route):
+    """Fraction of the candidate's corridor shared with an existing route.
+
+    The candidate is sampled at ~100 points evenly spaced by cumulative
+    distance; a sample counts as shared when it lies < 0.75 miles from
+    the existing route's polyline (stride-sampled to <=400 vertices).
+    Distance is measured to the polyline's segments, not just its
+    vertices: with 400 vertices spread over a long route, vertex-only
+    distance leaves >0.75 mi gaps *on the same corridor*, which would
+    score even an identical route as mostly unshared. Segment distance
+    keeps the 0.75 mi corridor test meaningful at any route length.
+
+    The measure is asymmetric by design: it asks whether the *new* route
+    adds a new corridor over the ones already kept, so only
+    candidate-vs-existing is checked (a short route inside a long one
+    scores ~1.0, while the reverse would score low — but the long route
+    is already kept, so the short one adds nothing either way).
+    """
+    candidate_geometry = _geometry_of(candidate)
+    existing_geometry = _geometry_of(existing_route)
+    samples = _sample_by_distance(candidate_geometry, samples=100)
+    if not samples or not existing_geometry:
+        return 0.0
+    reference = _stride_sample(existing_geometry, max_points=400)
+    if len(reference) == 1:
+        segments = [(reference[0], reference[0])]
+    else:
+        segments = list(zip(reference, reference[1:]))
+    shared = 0
+    for lat, lng in samples:
+        nearest = min(
+            _point_to_segment_miles(lat, lng, a[0], a[1], b[0], b[1])
+            for a, b in segments
+        )
+        if nearest < 0.75:
+            shared += 1
+    return shared / len(samples)
 
 
 def _is_duplicate(candidate, existing):
-    """Two routes are duplicates if distance and duration are both within 2%."""
+    """Duplicate if the fast 2% signal OR geometry overlap says so.
+
+    Fast signal: distance and duration both within 2%. Geometry signal:
+    overlap_ratio > 0.80 against any kept route. Either signal alone
+    marks a duplicate, so near-identical corridors with slightly
+    different totals are still filtered.
+    """
     for route in existing:
         dist_close = abs(candidate["distance_miles"] - route["distance_miles"]) <= 0.02 * max(
             route["distance_miles"], 1.0
@@ -228,6 +400,8 @@ def _is_duplicate(candidate, existing):
             route["duration_seconds"], 1.0
         )
         if dist_close and dur_close:
+            return True
+        if overlap_ratio(candidate, route) > 0.80:
             return True
     return False
 
@@ -259,6 +433,46 @@ def _via_point_variants(origin, destination, base_route):
     """Generate alternative routes via a point offset from the route midpoint."""
     variants = []
     for via in _via_points(origin, destination, base_route):
+        try:
+            raw_routes = _osrm_request(
+                [(origin["lat"], origin["lng"]), via, (destination["lat"], destination["lng"])],
+                alternatives=1,
+            )
+        except RoutingError:
+            continue
+        variants.append(_normalise_route(raw_routes[0]))
+    return variants
+
+
+def _second_ring_via_points(origin, destination, base_route):
+    """Wider detour vias at 1/3 and 2/3 along the base route.
+
+    Offset perpendicular by 0.7 degrees (both signs) — a bigger nudge
+    than the midpoint ring, tried only when fewer than 3 distinct routes
+    survive the alternatives and midpoint variants. Returns 4 points:
+    (1/3, +), (1/3, -), (2/3, +), (2/3, -).
+    """
+    geometry = base_route["geometry"]
+    distances = cumulative_distances(geometry)
+    total = distances[-1]
+
+    dy = destination["lat"] - origin["lat"]
+    dx = destination["lng"] - origin["lng"]
+    length = math.hypot(dx, dy) or 1.0
+    perp_x, perp_y = -dy / length, dx / length
+
+    vias = []
+    for fraction in (1 / 3, 2 / 3):
+        lat, lng = interpolate_at_distance(geometry, distances, total * fraction)
+        for sign in (1, -1):
+            vias.append((lat + sign * 0.7 * perp_y, lng + sign * 0.7 * perp_x))
+    return vias
+
+
+def _osrm_variants_for_vias(origin, destination, vias):
+    """OSRM routes through each via-point (failures skipped)."""
+    variants = []
+    for via in vias:
         try:
             raw_routes = _osrm_request(
                 [(origin["lat"], origin["lng"]), via, (destination["lat"], destination["lng"])],
@@ -343,13 +557,17 @@ def _valhalla_routes(origin, destination, via=None):
             points = _decode_polyline6(leg.get("shape") or "")
             geometry.extend(points[1:] if geometry else points)
         summary = trip.get("summary") or {}
-        routes.append(
-            {
-                "distance_miles": float(summary.get("length") or 0),
-                "duration_seconds": float(summary.get("time") or 0),
-                "geometry": geometry,
-            }
+        route = {
+            "distance_miles": float(summary.get("length") or 0),
+            "duration_seconds": float(summary.get("time") or 0),
+            "geometry": geometry,
+        }
+        profile = _valhalla_time_profile(
+            legs, route["distance_miles"], route["duration_seconds"]
         )
+        if profile is not None:
+            route["time_profile"] = profile
+        routes.append(route)
     if not routes:
         raise RoutingError("No driving route found between these locations.")
     return routes
@@ -359,7 +577,12 @@ def get_routes(origin, destination):
     """Return up to 3 distinct routes between two geocoded places.
 
     OSRM is primary (alternatives + via-point variants); Valhalla is the
-    fallback when OSRM fails or rate-limits.
+    fallback when OSRM fails or rate-limits. Distinctness is enforced by
+    geometry-overlap filtering (plus a 2% distance/duration fast signal);
+    when fewer than 3 distinct routes survive, a wider second detour ring
+    (vias at 1/3 and 2/3 along the base route, offset 0.7 degrees) is
+    tried. Fewer than 3 routes are returned honestly when no more
+    distinct corridors exist — routes are never fabricated.
     """
     try:
         raw_routes = _osrm_request(
@@ -372,8 +595,17 @@ def get_routes(origin, destination):
         for route in _valhalla_routes(origin, destination):
             if not _is_duplicate(route, routes):
                 routes.append(route)
-        if len(routes) < 3:
-            for via in _via_points(origin, destination, routes[0]):
+        # Midpoint ring, then the wider second ring, until 3 distinct
+        # routes exist. Whatever survives is returned as-is: routes are
+        # never fabricated to reach three.
+        via_rings = [
+            _via_points(origin, destination, routes[0]),
+            _second_ring_via_points(origin, destination, routes[0]),
+        ]
+        for vias in via_rings:
+            if len(routes) >= 3:
+                break
+            for via in vias:
                 if len(routes) >= 3:
                     break
                 try:
@@ -392,6 +624,14 @@ def get_routes(origin, destination):
 
     if len(routes) < 3:
         for variant in _via_point_variants(origin, destination, routes[0]):
+            if len(routes) >= 3:
+                break
+            if not _is_duplicate(variant, routes):
+                routes.append(variant)
+
+    if len(routes) < 3:
+        second_ring = _second_ring_via_points(origin, destination, routes[0])
+        for variant in _osrm_variants_for_vias(origin, destination, second_ring):
             if len(routes) >= 3:
                 break
             if not _is_duplicate(variant, routes):

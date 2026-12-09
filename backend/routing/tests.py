@@ -112,12 +112,14 @@ class CheckpointRiskTests(SimpleTestCase):
         )
 
 
-def _route(severe, high, avg, duration, distance=500.0):
+def _route(severe, high, avg, duration, distance=500.0, no_travel=0.0):
     return {
         "summary": {
+            "no_travel_miles": no_travel,
             "severe_miles": severe,
             "high_miles": high,
             "avg_risk": avg,
+            "ranking_avg_risk": avg,
             "duration_seconds": duration,
             "distance_miles": distance,
         }
@@ -132,18 +134,53 @@ class RecommendationTests(SimpleTestCase):
         self.assertIs(ordered[0], slow_safe)
         self.assertTrue(slow_safe["recommended"])
         self.assertIn("severe-risk miles", slow_safe["recommendation_reason"])
+        self.assertEqual(slow_safe["reason_codes"], ["FEWEST_SEVERE_MILES"])
+
+    def test_no_travel_veto_beats_speed(self):
+        # Faster route with No Travel miles loses to a slower clean route.
+        fast_nt = _route(severe=0.0, high=0.0, avg=1.2, duration=30_000, no_travel=10.0)
+        slow_clean = _route(severe=0.0, high=0.0, avg=1.5, duration=40_000, no_travel=0.0)
+        ordered = risk.rank_routes([fast_nt, slow_clean])
+        self.assertIs(ordered[0], slow_clean)
+        self.assertTrue(slow_clean["recommended"])
+        self.assertEqual(slow_clean["reason_codes"], ["NO_TRAVEL_VETO"])
+        self.assertIn("No Travel", slow_clean["recommendation_reason"])
+        self.assertIn("vetoed first", slow_clean["recommendation_reason"])
+
+    def test_all_no_travel_fewest_wins_least_bad(self):
+        # Every route has No Travel exposure: fewer NT miles wins and is
+        # still flagged recommended (least-bad); the warning banner is
+        # the frontend's job.
+        worse = _route(severe=0.0, high=0.0, avg=2.0, duration=30_000, no_travel=25.0)
+        least_bad = _route(severe=5.0, high=0.0, avg=2.5, duration=40_000, no_travel=5.0)
+        ordered = risk.rank_routes([worse, least_bad])
+        self.assertIs(ordered[0], least_bad)
+        self.assertTrue(least_bad["recommended"])
+        self.assertEqual(least_bad["reason_codes"], ["NO_TRAVEL_VETO"])
+        self.assertIn("No Travel", least_bad["recommendation_reason"])
+
+    def test_no_travel_veto_beats_severe_count(self):
+        # Severe tier excludes No Travel: A has more Severe miles but no
+        # No Travel, B has zero Severe but 5 No Travel miles -> A wins.
+        a = _route(severe=20.0, high=0.0, avg=2.0, duration=40_000, no_travel=0.0)
+        b = _route(severe=0.0, high=0.0, avg=1.5, duration=30_000, no_travel=5.0)
+        ordered = risk.rank_routes([b, a])
+        self.assertIs(ordered[0], a)
+        self.assertEqual(a["reason_codes"], ["NO_TRAVEL_VETO"])
 
     def test_high_miles_break_severe_tie(self):
         a = _route(severe=5.0, high=20.0, avg=1.5, duration=30_000)
         b = _route(severe=5.0, high=5.0, avg=2.5, duration=40_000)
         ordered = risk.rank_routes([a, b])
         self.assertIs(ordered[0], b)
+        self.assertEqual(b["reason_codes"], ["FEWEST_HIGH_MILES"])
 
     def test_avg_risk_breaks_high_tie(self):
         a = _route(severe=5.0, high=5.0, avg=2.0, duration=30_000)
         b = _route(severe=5.0, high=5.0, avg=1.4, duration=40_000)
         ordered = risk.rank_routes([a, b])
         self.assertIs(ordered[0], b)
+        self.assertEqual(b["reason_codes"], ["LOWEST_AVERAGE_RISK"])
 
     def test_duration_breaks_avg_tie(self):
         a = _route(severe=5.0, high=5.0, avg=1.4, duration=40_000)
@@ -151,12 +188,14 @@ class RecommendationTests(SimpleTestCase):
         ordered = risk.rank_routes([a, b])
         self.assertIs(ordered[0], b)
         self.assertIn("shortest travel time", b["recommendation_reason"])
+        self.assertEqual(b["reason_codes"], ["SHORTEST_TRAVEL_TIME"])
 
     def test_single_route_reason(self):
         only = _route(severe=0.0, high=0.0, avg=1.0, duration=3600)
         ordered = risk.rank_routes([only])
         self.assertTrue(ordered[0]["recommended"])
         self.assertIn("Only route", ordered[0]["recommendation_reason"])
+        self.assertEqual(ordered[0]["reason_codes"], ["ONLY_ROUTE"])
 
 
 class SummaryTests(SimpleTestCase):
@@ -177,14 +216,58 @@ class SummaryTests(SimpleTestCase):
         self.assertEqual(summary["max_risk_level"], "Severe")
         self.assertEqual(summary["counts_by_level"]["Low"], 2)
 
-    def test_no_travel_counts_as_severe_miles(self):
+    def test_no_travel_counts_separately_from_severe_miles(self):
+        # No Travel miles are their own tier: they no longer inflate
+        # severe_miles, which counts exactly Severe (score 4) only.
         checkpoints = [
             {"distance_miles": 0.0, "risk_score": risk.NO_TRAVEL},
             {"distance_miles": 10.0, "risk_score": risk.LOW},
         ]
         summary = risk.summarise_route(checkpoints, 10.0, 900)
-        self.assertEqual(summary["severe_miles"], 10.0)
+        self.assertEqual(summary["no_travel_miles"], 10.0)
+        self.assertEqual(summary["severe_miles"], 0.0)
         self.assertEqual(summary["max_risk_level"], "No Travel")
+
+    def test_risk_miles_hand_example_and_segment_integrity(self):
+        # Hand-computed: segments inherit the starting checkpoint's risk.
+        # 0-10 Low, 10-30 Severe (20 mi), 30-40 No Travel (10 mi),
+        # 40-50 High (10 mi); the last checkpoint starts no segment.
+        checkpoints = [
+            {"distance_miles": 0.0, "risk_score": risk.LOW},
+            {"distance_miles": 10.0, "risk_score": risk.SEVERE},
+            {"distance_miles": 30.0, "risk_score": risk.NO_TRAVEL},
+            {"distance_miles": 40.0, "risk_score": risk.HIGH},
+            {"distance_miles": 50.0, "risk_score": risk.LOW},
+        ]
+        summary = risk.summarise_route(checkpoints, 50.0, 5400)
+        self.assertEqual(summary["severe_miles"], 20.0)
+        self.assertEqual(summary["no_travel_miles"], 10.0)
+        self.assertEqual(summary["high_miles"], 10.0)
+        self.assertEqual(summary["coverage_pct"], 100.0)
+        self.assertEqual(summary["unknown_miles"], 0.0)
+        # No double-counting: segment miles sum to the last checkpoint's
+        # distance exactly.
+        self.assertAlmostEqual(
+            sum(summary["miles_by_level"].values()), 50.0, places=1
+        )
+        self.assertEqual(summary["miles_by_level"]["Severe"], 20.0)
+        self.assertEqual(summary["miles_by_level"]["No Travel"], 10.0)
+        self.assertEqual(summary["miles_by_level"]["High"], 10.0)
+        self.assertEqual(summary["miles_by_level"]["Low"], 10.0)
+
+    def test_coverage_pct_with_unknown_segment(self):
+        # 0-10 Low (known), 10-30 Unknown: coverage 10/30 = 33.3%, and
+        # Unknown miles stay out of the displayed average.
+        checkpoints = [
+            {"distance_miles": 0.0, "risk_score": risk.LOW},
+            {"distance_miles": 10.0, "risk_score": risk.UNKNOWN},
+            {"distance_miles": 30.0, "risk_score": risk.LOW},
+        ]
+        summary = risk.summarise_route(checkpoints, 30.0, 2700)
+        self.assertEqual(summary["unknown_miles"], 20.0)
+        self.assertEqual(summary["coverage_pct"], 33.3)
+        self.assertLess(summary["coverage_pct"], 100.0)
+        self.assertEqual(summary["avg_risk"], 1.0)  # known miles only
 
 
 class CheckpointSamplingTests(SimpleTestCase):
@@ -223,6 +306,69 @@ class CheckpointSamplingTests(SimpleTestCase):
             (mid["eta"] - expected).total_seconds(), 0, delta=2
         )
 
+    def test_two_speed_time_profile_shifts_etas(self):
+        # 100-mile straight route: first 50 mi slow (3600s), second 50 mi
+        # fast (1800s). Checkpoint at 25 mi -> 1800s, at 75 mi -> 4500s.
+        # Time gaps are non-uniform: 25->50 mi takes 1800s, 50->75 takes
+        # 900s. (Constant speed would give 1350s / 4050s instead.)
+        miles_per_degree = geo.cumulative_distances([[0.0, 0.0], [0.0, 1.0]])[-1]
+        geometry = [
+            [0.0, (100.0 / miles_per_degree) * i / 50] for i in range(51)
+        ]
+        checkpoints = geo.build_checkpoints(
+            geometry,
+            100.0,
+            5400,
+            self.departure,
+            25,
+            time_profile=[[0, 0], [50, 3600], [100, 5400]],
+        )
+        by_distance = {cp["distance_miles"]: cp for cp in checkpoints}
+        self.assertEqual(by_distance[0.0]["eta_offset_seconds"], 0)
+        self.assertEqual(by_distance[25.0]["eta_offset_seconds"], 1800)
+        self.assertEqual(by_distance[50.0]["eta_offset_seconds"], 3600)
+        self.assertEqual(by_distance[75.0]["eta_offset_seconds"], 4500)
+        self.assertEqual(by_distance[100.0]["eta_offset_seconds"], 5400)
+        gap_slow = (
+            by_distance[50.0]["eta_offset_seconds"]
+            - by_distance[25.0]["eta_offset_seconds"]
+        )
+        gap_fast = (
+            by_distance[75.0]["eta_offset_seconds"]
+            - by_distance[50.0]["eta_offset_seconds"]
+        )
+        self.assertEqual(gap_slow, 1800)
+        self.assertEqual(gap_fast, 900)
+        self.assertNotEqual(gap_slow, gap_fast)
+        offsets = [cp["eta_offset_seconds"] for cp in checkpoints]
+        self.assertEqual(offsets, sorted(offsets))  # monotonic
+        for cp in checkpoints:
+            self.assertEqual(
+                cp["eta"], self.departure + timedelta(seconds=cp["eta_offset_seconds"])
+            )
+
+    def test_degenerate_time_profile_falls_back_to_constant_speed(self):
+        checkpoints = geo.build_checkpoints(
+            self.geometry,
+            self.total_miles,
+            36_000,
+            self.departure,
+            25,
+            time_profile=[[0, 0], [10, 500], [5, 900]],  # non-monotonic
+        )
+        mid = checkpoints[len(checkpoints) // 2]
+        expected = round(36_000 * mid["distance_miles"] / self.total_miles)
+        self.assertAlmostEqual(mid["eta_offset_seconds"], expected, delta=2)
+
+    def test_eta_offset_seconds_constant_speed(self):
+        checkpoints = geo.build_checkpoints(
+            self.geometry, self.total_miles, 36_000, self.departure, 25
+        )
+        self.assertEqual(checkpoints[0]["eta_offset_seconds"], 0)
+        self.assertEqual(checkpoints[-1]["eta_offset_seconds"], 36_000)
+        offsets = [cp["eta_offset_seconds"] for cp in checkpoints]
+        self.assertEqual(offsets, sorted(offsets))
+
     def test_interval_choices_change_count(self):
         counts = {
             interval: len(
@@ -234,6 +380,102 @@ class CheckpointSamplingTests(SimpleTestCase):
         }
         self.assertGreater(counts[10], counts[25])
         self.assertGreater(counts[25], counts[50])
+
+
+class OverlapFilterTests(SimpleTestCase):
+    """Distinct-route filtering by geometry overlap (no network)."""
+
+    def _straight(self, lat=0.0):
+        return [[lat, lng / 10.0] for lng in range(0, 41)]  # 0 -> 4 deg east
+
+    def _route_dict(self, geometry, distance=276.0, duration=14_400):
+        return {
+            "distance_miles": distance,
+            "duration_seconds": duration,
+            "geometry": geometry,
+        }
+
+    def test_identical_geometries_are_duplicates(self):
+        existing = self._route_dict(self._straight())
+        # Totals differ by >2%, so only the overlap signal can fire.
+        candidate = self._route_dict(self._straight(), distance=320.0, duration=18_000)
+        self.assertGreater(services.overlap_ratio(candidate, existing), 0.80)
+        self.assertTrue(services._is_duplicate(candidate, [existing]))
+
+    def test_one_degree_offset_is_distinct(self):
+        existing = self._route_dict(self._straight(lat=0.0))
+        candidate = self._route_dict(self._straight(lat=1.0), distance=320.0, duration=18_000)
+        self.assertLess(services.overlap_ratio(candidate, existing), 0.80)
+        self.assertFalse(services._is_duplicate(candidate, [existing]))
+
+    def test_shared_first_half_then_diverging_is_partial_overlap(self):
+        existing = self._route_dict(self._straight())
+        diverging = [[0.0, lng / 10.0] for lng in range(0, 21)]  # shared 0 -> 2 deg
+        diverging += [
+            [(lng - 20) / 10.0, lng / 10.0] for lng in range(21, 41)
+        ]  # climbs to lat 2.0 by lng 4.0
+        candidate = self._route_dict(diverging, distance=340.0, duration=19_000)
+        ratio = services.overlap_ratio(candidate, existing)
+        self.assertGreater(ratio, 0.3)
+        self.assertLess(ratio, 0.7)
+        self.assertFalse(services._is_duplicate(candidate, [existing]))
+
+    def test_fast_two_percent_signal_still_marks_duplicate(self):
+        existing = self._route_dict(self._straight(lat=0.0))
+        candidate = self._route_dict(self._straight(lat=1.0), distance=277.0, duration=14_500)
+        # Geometry is distinct, but totals are within 2% -> duplicate.
+        self.assertTrue(services._is_duplicate(candidate, [existing]))
+
+
+class TimeProfileConstructionTests(SimpleTestCase):
+    """Per-step breakpoints from OSRM steps / Valhalla maneuvers."""
+
+    def test_osrm_steps_build_cumulative_profile(self):
+        raw = {
+            "distance": 100 * services.METERS_PER_MILE,
+            "duration": 5400,
+            "geometry": {"coordinates": [[0.0, 0.0], [1.0, 0.0]]},
+            "legs": [
+                {
+                    "steps": [
+                        {"distance": 50 * services.METERS_PER_MILE, "duration": 3600},
+                        {"distance": 50 * services.METERS_PER_MILE, "duration": 1800},
+                    ]
+                }
+            ],
+        }
+        route = services._normalise_route(raw)
+        self.assertEqual(route["time_profile"][0], [0.0, 0.0])
+        self.assertAlmostEqual(route["time_profile"][1][0], 50.0, places=3)
+        self.assertEqual(route["time_profile"][1][1], 3600.0)
+        self.assertAlmostEqual(route["time_profile"][-1][0], 100.0, places=3)
+        self.assertEqual(route["time_profile"][-1][1], 5400.0)
+
+    def test_osrm_without_steps_omits_profile(self):
+        raw = {
+            "distance": 100 * services.METERS_PER_MILE,
+            "duration": 5400,
+            "geometry": {"coordinates": [[0.0, 0.0], [1.0, 0.0]]},
+            "legs": [{"steps": []}],
+        }
+        self.assertNotIn("time_profile", services._normalise_route(raw))
+
+    def test_valhalla_maneuvers_build_profile_with_zero_first_length(self):
+        legs = [
+            {
+                "maneuvers": [
+                    {"length": 0.0, "time": 0},
+                    {"length": 40.0, "time": 2400},
+                    {"length": 60.0, "time": 3000},
+                ]
+            }
+        ]
+        profile = services._valhalla_time_profile(legs, 100.0, 5400)
+        self.assertEqual(profile[0], [0.0, 0.0])
+        self.assertEqual(profile[-1], [100.0, 5400.0])
+        self.assertIn([40.0, 2400.0], profile)
+        distances = [d for d, _ in profile]
+        self.assertEqual(distances, sorted(distances))
 
 
 class WeatherParsingTests(SimpleTestCase):
@@ -323,6 +565,18 @@ class PlanRouteApiTests(TestCase):
         self.assertEqual(len(recommended), 1)
         self.assertIs(data["routes"][0], recommended[0])
         self.assertTrue(recommended[0]["recommendation_reason"])
+        self.assertEqual(len(recommended[0]["reason_codes"]), 1)
+        self.assertIn(
+            recommended[0]["reason_codes"][0],
+            {
+                "NO_TRAVEL_VETO",
+                "FEWEST_SEVERE_MILES",
+                "FEWEST_HIGH_MILES",
+                "LOWEST_AVERAGE_RISK",
+                "SHORTEST_TRAVEL_TIME",
+                "ONLY_ROUTE",
+            },
+        )
 
         for route in data["routes"]:
             checkpoints = route["checkpoints"]
@@ -330,6 +584,9 @@ class PlanRouteApiTests(TestCase):
             self.assertEqual(checkpoints[0]["distance_miles"], 0.0)
             etas = [cp["eta_iso"] for cp in checkpoints]
             self.assertEqual(etas, sorted(etas))
+            offsets = [cp["eta_offset_seconds"] for cp in checkpoints]
+            self.assertEqual(offsets, sorted(offsets))  # monotonic
+            self.assertEqual(offsets[0], 0)
             for cp in checkpoints:
                 self.assertEqual(len(cp["hourly_risk_scores"]), 49)
                 self.assertIn(cp["risk_level"], risk.LEVEL_NAMES.values())
@@ -337,6 +594,33 @@ class PlanRouteApiTests(TestCase):
             self.assertEqual(summary["checkpoint_count"], len(checkpoints))
             self.assertIn("severe_miles", summary)
             self.assertIn("high_miles", summary)
+            self.assertIn("no_travel_miles", summary)
+            self.assertIn("coverage_pct", summary)
+            self.assertEqual(summary["coverage_pct"], 100.0)
+
+    @patch("routing.services.fetch_weather", side_effect=_fake_forecasts)
+    @patch("routing.services.get_routes")
+    @patch("routing.services.geocode")
+    def test_time_profile_flows_into_checkpoint_etas(
+        self, mock_geocode, mock_routes, mock_weather
+    ):
+        """Per-segment ETAs: a slow first half delays early checkpoints."""
+        mock_geocode.side_effect = self._geocode_side_effect
+        route = _fake_route(100.0, 5400)
+        route["time_profile"] = [[0, 0], [50, 3600], [100, 5400]]
+        mock_routes.return_value = [route]
+        response = self.client.post("/api/plan-route/", self.payload, format="json")
+        self.assertEqual(response.status_code, 200)
+
+        data = response.json()
+        self.assertEqual(data["meta"]["notes"], ["1 distinct route(s) found for this trip."])
+        checkpoints = data["routes"][0]["checkpoints"]
+        by_distance = {cp["distance_miles"]: cp for cp in checkpoints}
+        self.assertEqual(by_distance[25.0]["eta_offset_seconds"], 1800)
+        self.assertEqual(by_distance[75.0]["eta_offset_seconds"], 4500)
+        offsets = [cp["eta_offset_seconds"] for cp in checkpoints]
+        self.assertEqual(offsets, sorted(offsets))
+        self.assertEqual(data["routes"][0]["reason_codes"], ["ONLY_ROUTE"])
 
     @patch("routing.services.fetch_weather")
     @patch("routing.services.get_routes")
@@ -587,9 +871,11 @@ class ProviderFallbackTests(SimpleTestCase):
     def test_valhalla_fallback_when_osrm_fails(self):
         origin = {"name": "A", "lat": 32.78, "lng": -96.80}
         destination = {"name": "B", "lat": 41.88, "lng": -87.62}
+        # Distinct corridors (second route bows ~1 degree north) so the
+        # geometry-overlap filter keeps both fallback routes.
         fake = [
-            {"distance_miles": 960.0, "duration_seconds": 60000, "geometry": [[32.78, -96.80], [41.88, -87.62]]},
-            {"distance_miles": 990.0, "duration_seconds": 62000, "geometry": [[32.78, -96.80], [41.88, -87.62]]},
+            {"distance_miles": 960.0, "duration_seconds": 60000, "geometry": [[32.78, -96.80], [37.0, -92.0], [41.88, -87.62]]},
+            {"distance_miles": 990.0, "duration_seconds": 62000, "geometry": [[32.78, -96.80], [38.5, -92.0], [41.88, -87.62]]},
         ]
         with patch.object(services, "_osrm_request", side_effect=services.RoutingError("429")), patch.object(
             services, "_valhalla_routes", return_value=fake

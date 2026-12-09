@@ -32,6 +32,8 @@ export default function DepartureOptimizer({ routes, departureIso, appliedOffset
   let recommendation;
   if (!safest || safest.offset === 0) {
     recommendation = "Your selected departure is already the safest in the next 24 hours.";
+  } else if ((safest.no_travel_miles ?? 0) < (baseline.no_travel_miles ?? 0)) {
+    recommendation = `Safest departure: +${safest.offset}h (${formatClock(safest.departureMs)}) — cuts No-Travel exposure from ${(baseline.no_travel_miles ?? 0).toFixed(1)} mi to ${(safest.no_travel_miles ?? 0).toFixed(1)} mi on Route ${safest.bestRouteId}. No-Travel miles rule a departure out first.`;
   } else if (safest.severe_miles < baseline.severe_miles) {
     recommendation = `Safest departure: +${safest.offset}h (${formatClock(safest.departureMs)}) — cuts severe exposure from ${baseline.severe_miles.toFixed(1)} mi to ${safest.severe_miles.toFixed(1)} mi on Route ${safest.bestRouteId}.`;
   } else if (safest.high_miles < baseline.high_miles) {
@@ -75,6 +77,9 @@ export default function DepartureOptimizer({ routes, departureIso, appliedOffset
               </span>
               <span className="departure-figures">
                 <span>Route {row.bestRouteId}</span>
+                {(row.no_travel_miles ?? 0) > 0 && (
+                  <span>{row.no_travel_miles.toFixed(1)} No-Travel mi</span>
+                )}
                 <span>{row.severe_miles.toFixed(1)} severe mi</span>
                 <span>{row.high_miles.toFixed(1)} high mi</span>
                 <span>avg {row.avg_risk.toFixed(2)}/5</span>

@@ -7,7 +7,7 @@ import { checkpointAt, riskColor, riskName } from "../risk";
  * the slider hour falls (time fraction of total drive time — approximate,
  * labelled as such). Clicking a dot flies the map to that checkpoint.
  */
-export default function TimelineScrubber({ route, sliderHour, onFocusCheckpoint, departureOffset = 0, departureIso = null }) {
+export default function TimelineScrubber({ route, sliderHour, onFocusCheckpoint, onSelectCheckpoint, departureOffset = 0, departureIso = null }) {
   if (!route || !route.checkpoints.length) return null;
   const totalMiles = route.checkpoints[route.checkpoints.length - 1].distance_miles || 1;
   const tripHours = (route.summary?.duration_seconds ?? 0) / 3600;
@@ -31,7 +31,10 @@ export default function TimelineScrubber({ route, sliderHour, onFocusCheckpoint,
               style={{ left: `${left}%`, backgroundColor: riskColor(at.score) }}
               title={`Mile ${cp.distance_miles.toFixed(0)} — ${riskName(at.score)}${at.wind_mph === null || at.wind_mph === undefined ? "" : `, wind ${at.wind_mph.toFixed(0)} mph`}`}
               aria-label={`Fly to checkpoint at mile ${cp.distance_miles.toFixed(0)}, ${riskName(at.score)} risk`}
-              onClick={() => onFocusCheckpoint(cp.distance_miles)}
+              onClick={() => {
+                onSelectCheckpoint?.(cp.distance_miles);
+                onFocusCheckpoint(cp.distance_miles);
+              }}
             />
           );
         })}

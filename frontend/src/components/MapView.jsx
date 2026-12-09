@@ -15,7 +15,7 @@ function loadHeatPlugin() {
   return heatPluginPromise;
 }
 
-import { HEAT_GRADIENT, RISK_LEVELS, checkpointAt, formatEta, heatIntensity, riskColor, riskName, shiftedEtaIso } from "../risk";
+import { HEAT_GRADIENT, RISK_LEVELS, checkpointAt, formatEta, heatIntensity, riskColor, riskName, shiftedEtaIso, truckPositionAt } from "../risk";
 
 const ROUTE_COLORS = { selected: "#1565c0", recommended: "#1565c0", other: "#8a94a6" };
 
@@ -99,7 +99,7 @@ function popupHtml(cp, sliderHour, departureOffset, departureIso) {
     </div>`;
 }
 
-export default function MapView({ routes, selectedId, sliderHour, meta, loading, onSelectRoute, hoverRouteId, highlightCheckpoint, focusCheckpoint, departureOffset = 0 }) {
+export default function MapView({ routes, selectedId, sliderHour, meta, loading, onSelectRoute, onSelectCheckpoint, hoverRouteId, highlightCheckpoint, focusCheckpoint, departureOffset = 0 }) {
   const departureIso = meta?.departure_datetime ?? null;
   const containerRef = useRef(null);
   const mapRef = useRef(null);
@@ -110,6 +110,8 @@ export default function MapView({ routes, selectedId, sliderHour, meta, loading,
   const openCheckpointRef = useRef(null);
   const markersRef = useRef(new Map());
   const linesRef = useRef(new Map());
+  const hitsRef = useRef(new Map());
+  const truckMarkerRef = useRef(null);
   const casingsRef = useRef(new Map());
   const basemapRef = useRef({ streets: null, satellite: null, labels: null });
   const [heatReady, setHeatReady] = useState(false);
@@ -194,6 +196,7 @@ export default function MapView({ routes, selectedId, sliderHour, meta, loading,
     routeLayer.clearLayers();
     endpoints.clearLayers();
     linesRef.current.clear();
+    hitsRef.current.clear();
     casingsRef.current.clear();
 
     const bounds = L.latLngBounds([]);
@@ -218,6 +221,18 @@ export default function MapView({ routes, selectedId, sliderHour, meta, loading,
       line.on("click", () => onSelectRoute(route.id));
       line.addTo(routeLayer);
       linesRef.current.set(route.id, line);
+      // Invisible wider hit-polyline: thin alternative routes stay easy
+      // to click. Shares the visible line's click → same selectedId
+      // state the cards use, so card click ↔ map click stay in sync.
+      const hit = L.polyline(route.geometry, {
+        color: "#000000",
+        weight: 14,
+        opacity: 0,
+      });
+      hit.isHitLine = true;
+      hit.on("click", () => onSelectRoute(route.id));
+      hit.addTo(routeLayer);
+      hitsRef.current.set(route.id, hit);
       bounds.extend(line.getBounds());
     });
 
@@ -275,6 +290,8 @@ export default function MapView({ routes, selectedId, sliderHour, meta, loading,
     casingsRef.current.forEach((casing, routeId) => {
       casing.setStyle({ weight: routeId === selectedId ? 10 : 6 });
     });
+    // Keep invisible hit-lines on top so the full 14px click width works.
+    hitsRef.current.forEach((hit) => hit.bringToFront());
     // Fly to the newly selected route so the eye travels with the switch
     // (instant under reduced motion).
     const map = mapRef.current;
@@ -346,6 +363,9 @@ export default function MapView({ routes, selectedId, sliderHour, meta, loading,
       })
         .bindPopup(popupHtml(cp, sliderHour, departureOffset, departureIso))
         .addTo(checkpointLayer);
+      marker.on("click", () => {
+        onSelectCheckpoint?.(cp.distance_miles);
+      });
       marker.on("popupopen", () => {
         openCheckpointRef.current = cp.distance_miles;
       });
@@ -394,6 +414,52 @@ export default function MapView({ routes, selectedId, sliderHour, meta, loading,
       if (open && !open.isPopupOpen()) open.openPopup();
     }
   }, [routes, selectedId, sliderHour, heatReady, departureOffset, departureIso]);
+
+  // Truck position marker: shown only in slider mode, at the estimated
+  // position for departure + offset + sliderHour along the selected
+  // route. Non-interactive so it never fights checkpoint popups.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const route = routes.find((r) => r.id === selectedId) || routes[0];
+    const position =
+      sliderHour === null || !route
+        ? null
+        : truckPositionAt(route, sliderHour, departureOffset, departureIso);
+    if (!position) {
+      if (truckMarkerRef.current) {
+        truckMarkerRef.current.remove();
+        truckMarkerRef.current = null;
+      }
+      return;
+    }
+    const label = position.arrived
+      ? "Truck · arrived"
+      : `Estimated position at +${sliderHour}h`;
+    const icon = L.divIcon({
+      className: "truck-marker-icon",
+      html: `<span class="truck-marker"><svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path d="M2 5h12v10H2zM14 9h4.5L22 12.5V15h-8z" fill="currentColor"/><circle cx="6" cy="17.5" r="1.8" fill="currentColor"/><circle cx="17.5" cy="17.5" r="1.8" fill="currentColor"/></svg><span>${position.arrived ? "Truck · arrived" : `Truck +${sliderHour}h`}</span></span>`,
+      iconSize: [110, 26],
+      iconAnchor: [55, 13],
+    });
+    if (!truckMarkerRef.current) {
+      truckMarkerRef.current = L.marker([position.lat, position.lng], {
+        icon,
+        interactive: false,
+        zIndexOffset: 1000,
+        keyboard: false,
+      }).addTo(map);
+    } else {
+      truckMarkerRef.current.setLatLng([position.lat, position.lng]);
+      truckMarkerRef.current.setIcon(icon);
+    }
+    truckMarkerRef.current.bindTooltip(label, {
+      permanent: true,
+      direction: "top",
+      offset: [0, -14],
+      className: "truck-tooltip",
+    });
+  }, [routes, selectedId, sliderHour, departureOffset, departureIso]);
 
   function fitRoute() {
     if (mapRef.current && boundsRef.current) {

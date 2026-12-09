@@ -11,7 +11,7 @@ function fmt(value, digits, suffix) {
  * departure shift moves every ETA — and its weather — by that many hours.
  * Missing forecast values render as "—" with risk Unknown.
  */
-export default function CheckpointList({ route, sliderHour, onHoverCheckpoint, onFocusCheckpoint, departureOffset = 0, departureIso = null }) {
+export default function CheckpointList({ route, sliderHour, onHoverCheckpoint, onFocusCheckpoint, onSelectCheckpoint, selectedCheckpoint = null, departureOffset = 0, departureIso = null }) {
   if (!route) return null;
   const worst = worstCheckpoint(route, sliderHour, departureOffset, departureIso);
   return (
@@ -48,10 +48,13 @@ export default function CheckpointList({ route, sliderHour, onHoverCheckpoint, o
               <tr
                 key={index}
                 style={{ animationDelay: `${Math.min(index, 14) * 28}ms` }}
-                className="checkpoint-row"
+                className={`checkpoint-row${cp.distance_miles === selectedCheckpoint ? " selected" : ""}`}
                 onMouseEnter={() => onHoverCheckpoint?.(cp.distance_miles)}
                 onMouseLeave={() => onHoverCheckpoint?.(null)}
-                onClick={() => onFocusCheckpoint?.(cp.distance_miles)}
+                onClick={() => {
+                  onSelectCheckpoint?.(cp.distance_miles);
+                  onFocusCheckpoint?.(cp.distance_miles);
+                }}
                 title="Click to fly to this checkpoint on the map"
               >
                 <td>{cp.distance_miles.toFixed(0)}</td>
@@ -69,8 +72,9 @@ export default function CheckpointList({ route, sliderHour, onHoverCheckpoint, o
         </tbody>
       </table>
       <p className="eta-note">
-        ETAs spread the routing engine's total drive time evenly along the route (steady highway
-        pace). Rest breaks, fuel stops and traffic are not included — add your own stops on top.
+        ETAs follow road-segment speeds from the routing engine (faster highways, slower local
+        roads), not one average pace. Rest breaks, fuel stops and traffic are not included — add
+        your own stops on top.
       </p>
     </div>
   );

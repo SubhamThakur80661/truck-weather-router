@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 
-import { explainRecommendation, formatDuration, riskColor, routeVerdict, summaryAt } from "../risk";
+import { explainRecommendation, formatDuration, formatEta, riskColor, routeVerdict, summaryAt } from "../risk";
 
 const REDUCED_MOTION =
   typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -126,6 +126,14 @@ export default function RouteCards({ routes, selectedId, onSelect, sliderHour, o
             </div>
 
             <div className="route-card-big">
+              {(s.no_travel_miles ?? 0) > 0 && (
+                <BigStat
+                  value={s.no_travel_miles}
+                  format={(v) => v.toFixed(1)}
+                  label="No-Travel miles"
+                  color={riskColor(5)}
+                />
+              )}
               <BigStat
                 value={s.severe_miles}
                 format={(v) => v.toFixed(1)}
@@ -151,6 +159,19 @@ export default function RouteCards({ routes, selectedId, onSelect, sliderHour, o
               <span>{s.distance_miles.toFixed(1)} mi</span>
               <span>{s.checkpoint_count} checkpoints</span>
               <span>{(s.elevated_pct ?? 0).toFixed(1)}% of route under elevated risk</span>
+              {departureIso && (
+                <span>
+                  arrives{" "}
+                  {formatEta(
+                    new Date(
+                      Date.parse(departureIso) +
+                        departureOffset * 3600000 +
+                        s.duration_seconds * 1000
+                    ).toISOString()
+                  )}
+                </span>
+              )}
+              <span>weather coverage {Math.round(s.coverage_pct ?? 100)}%</span>
             </div>
             {s.unknown_miles > 0 && (
               <p className="route-card-reason">
@@ -172,8 +193,10 @@ export default function RouteCards({ routes, selectedId, onSelect, sliderHour, o
       })}
       <p className="risk-scale-note">
         Risk is scored 1 (Low) to 5 (No Travel) at every checkpoint from wind, rain and snow.
-        “Severe miles” counts road miles at Severe or No Travel; “high-risk miles” counts miles at
-        High. Routes are ranked safest first, then fastest.
+        “No-Travel miles” and “severe miles” are counted separately (severe miles means Severe
+        only); “high-risk miles” counts miles at High. Routes rank with a No Travel veto first —
+        any No-Travel miles lose before anything else — then fewest severe miles, fewest high
+        miles, lowest average risk, then fastest.
       </p>
     </div>
   );

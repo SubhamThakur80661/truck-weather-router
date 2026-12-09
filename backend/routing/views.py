@@ -70,6 +70,7 @@ def plan_route(request):
             raw["duration_seconds"],
             departure,
             interval_miles,
+            time_profile=raw.get("time_profile"),
         )
         routes.append(
             {
@@ -151,10 +152,7 @@ def plan_route(request):
 
     notes = []
     if len(routes) < 3:
-        notes.append(
-            f"Only {len(routes)} distinct route(s) exist between these locations; "
-            "showing all available options."
-        )
+        notes.append(f"{len(routes)} distinct route(s) found for this trip.")
 
     return Response(
         {
