@@ -173,9 +173,12 @@ def rank_routes(routes):
             f"({w['avg_risk']:.2f} vs {r['avg_risk']:.2f})."
         )
     else:
+        # Round once to whole minutes, matching the frontend's
+        # formatDuration, so card and explanation always agree.
+        total_minutes = (w["duration_seconds"] + 30) // 60
         reason = (
             "Equal weather risk profile; shortest travel time "
-            f"({w['duration_seconds'] // 3600}h {(w['duration_seconds'] % 3600) // 60:02d}m)."
+            f"({total_minutes // 60}h {total_minutes % 60:02d}m)."
         )
     winner["recommendation_reason"] = reason
     return ordered

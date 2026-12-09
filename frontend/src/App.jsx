@@ -91,7 +91,7 @@ export default function App() {
                   {note}
                 </div>
               ))}
-              <RouteCards routes={routes} selectedId={selectedRoute?.id} onSelect={setSelectedId} />
+              <RouteCards routes={routes} selectedId={selectedRoute?.id} onSelect={setSelectedId} sliderHour={sliderHour} />
 
               <div className="slider-panel">
                 <div className="slider-head">

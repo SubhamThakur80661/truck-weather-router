@@ -1,4 +1,4 @@
-import { formatDuration, riskColor } from "../risk";
+import { formatDuration, riskColor, summaryAt } from "../risk";
 
 function RiskChip({ level, score }) {
   return (
@@ -8,11 +8,13 @@ function RiskChip({ level, score }) {
   );
 }
 
-export default function RouteCards({ routes, selectedId, onSelect }) {
+export default function RouteCards({ routes, selectedId, onSelect, sliderHour }) {
   return (
     <div className="route-cards">
       {routes.map((route) => {
-        const s = route.summary;
+        // Aggregates follow the forecast slider; the Recommended badge
+        // stays ETA-based (it ranks the trip as actually driven).
+        const s = summaryAt(route, sliderHour);
         const selected = route.id === selectedId;
         return (
           <button
@@ -42,6 +44,9 @@ export default function RouteCards({ routes, selectedId, onSelect }) {
                 Avg risk: <strong>{s.avg_risk.toFixed(2)}</strong>
               </span>
             </div>
+            {sliderHour !== null && (
+              <p className="route-card-reason">Risk figures at +{sliderHour}h forecast.</p>
+            )}
             {route.recommended && route.recommendation_reason && (
               <p className="route-card-reason">{route.recommendation_reason}</p>
             )}

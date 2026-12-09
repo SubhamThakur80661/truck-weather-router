@@ -338,6 +338,63 @@ class PlanRouteApiTests(TestCase):
             self.assertIn("severe_miles", summary)
             self.assertIn("high_miles", summary)
 
+    @patch("routing.services.fetch_weather")
+    @patch("routing.services.get_routes")
+    @patch("routing.services.geocode")
+    def test_hourly_weather_matches_hourly_risk_scores(
+        self, mock_geocode, mock_routes, mock_weather
+    ):
+        """Slider contract: hourly weather values back the hourly scores.
+
+        The forecast slider re-renders weather columns and route aggregates
+        per hour, so each checkpoint must carry the weather behind every
+        hourly score — and that weather must actually vary by hour.
+        """
+        mock_geocode.side_effect = self._geocode_side_effect
+        mock_routes.return_value = [_fake_route(925.0, 48_600)]
+
+        def ramp_forecasts(coordinates):
+            base = datetime(2026, 12, 7, 0, 0, tzinfo=timezone.utc)
+            return [
+                {
+                    "times": [base + timedelta(hours=h) for h in range(168)],
+                    # Wind ramps 5 -> 55 mph over the first 50 hours, then calm.
+                    "wind_mph": [5.0 + h if h < 50 else 5.0 for h in range(168)],
+                    "rain_in_hr": [0.0] * 168,
+                    "snow_in_hr": [0.0] * 168,
+                }
+                for _ in coordinates
+            ]
+
+        mock_weather.side_effect = ramp_forecasts
+        response = self.client.post("/api/plan-route/", self.payload, format="json")
+        self.assertEqual(response.status_code, 200)
+
+        for route in response.json()["routes"]:
+            for cp in route["checkpoints"]:
+                self.assertEqual(len(cp["hourly_weather"]), 49)
+                self.assertEqual(len(cp["hourly_risk_scores"]), 49)
+                for hour, (weather, score) in enumerate(
+                    zip(cp["hourly_weather"], cp["hourly_risk_scores"])
+                ):
+                    self.assertEqual(
+                        risk.checkpoint_risk(
+                            weather["wind_mph"],
+                            weather["rain_in_hr"],
+                            weather["snow_in_hr"],
+                            self.payload["load_weight_lb"],
+                        ),
+                        score,
+                        f"hour {hour} weather/score mismatch",
+                    )
+                # Departure is 08:00Z; +24h wind (37 mph) must differ from
+                # the calm departure-hour wind (13 mph).
+                self.assertNotEqual(
+                    cp["hourly_weather"][0]["wind_mph"],
+                    cp["hourly_weather"][24]["wind_mph"],
+                )
+                self.assertGreater(cp["hourly_risk_scores"][24], cp["hourly_risk_scores"][0])
+
     @patch("routing.services.geocode", side_effect=services.GeocodeError("not found"))
     def test_geocode_failure_is_400(self, mock_geocode):
         response = self.client.post("/api/plan-route/", self.payload, format="json")

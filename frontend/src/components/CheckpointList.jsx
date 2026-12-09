@@ -1,8 +1,9 @@
-import { formatEta, riskColor, riskName } from "../risk";
+import { checkpointAt, formatEta, riskColor, riskName } from "../risk";
 
 /**
- * Scrollable checkpoint table for the selected route. Risk shown follows the
- * forecast slider when active, otherwise the truck's ETA risk.
+ * Scrollable checkpoint table for the selected route. Weather values and
+ * risk both follow the forecast slider when active (ETA values otherwise),
+ * so a row never pairs slider-hour risk with ETA weather.
  */
 export default function CheckpointList({ route, sliderHour }) {
   if (!route) return null;
@@ -10,7 +11,7 @@ export default function CheckpointList({ route, sliderHour }) {
     <div className="checkpoint-list">
       <h3>
         Route {route.id} checkpoints
-        {sliderHour !== null && <span className="checkpoint-mode"> — risk at +{sliderHour}h forecast</span>}
+        {sliderHour !== null && <span className="checkpoint-mode"> — weather at +{sliderHour}h forecast</span>}
       </h3>
       <table>
         <thead>
@@ -25,17 +26,17 @@ export default function CheckpointList({ route, sliderHour }) {
         </thead>
         <tbody>
           {route.checkpoints.map((cp, index) => {
-            const score = sliderHour === null ? cp.risk_score : cp.hourly_risk_scores[sliderHour];
+            const at = checkpointAt(cp, sliderHour);
             return (
               <tr key={index}>
                 <td>{cp.distance_miles.toFixed(0)}</td>
                 <td>{formatEta(cp.eta_iso)}</td>
-                <td>{cp.wind_mph.toFixed(0)} mph</td>
-                <td>{cp.rain_in_hr.toFixed(2)}″/h</td>
-                <td>{cp.snow_in_hr.toFixed(1)}″/h</td>
+                <td>{at.wind_mph.toFixed(0)} mph</td>
+                <td>{at.rain_in_hr.toFixed(2)}″/h</td>
+                <td>{at.snow_in_hr.toFixed(1)}″/h</td>
                 <td>
-                  <span className="risk-dot" style={{ backgroundColor: riskColor(score) }} />
-                  {riskName(score)}
+                  <span className="risk-dot" style={{ backgroundColor: riskColor(at.score) }} />
+                  {riskName(at.score)}
                 </td>
               </tr>
             );

@@ -15,27 +15,30 @@ function loadHeatPlugin() {
   return heatPluginPromise;
 }
 
-import { HEAT_GRADIENT, RISK_LEVELS, formatEta, heatIntensity, riskColor, riskName } from "../risk";
+import { HEAT_GRADIENT, RISK_LEVELS, checkpointAt, formatEta, heatIntensity, riskColor, riskName } from "../risk";
 
 const ROUTE_COLORS = { selected: "#1565c0", recommended: "#1565c0", other: "#8a94a6" };
 
 function checkpointScore(cp, sliderHour) {
-  return sliderHour === null ? cp.risk_score : cp.hourly_risk_scores[sliderHour];
+  return checkpointAt(cp, sliderHour).score;
 }
 
 function popupHtml(cp, sliderHour) {
-  const sliderLine =
+  const at = checkpointAt(cp, sliderHour);
+  const weatherHeading =
+    sliderHour === null ? "" : `<div>Weather at +${sliderHour}h forecast:</div>`;
+  const etaRiskLine =
     sliderHour === null
-      ? ""
-      : `<div>Risk at +${sliderHour}h forecast: <strong>${riskName(cp.hourly_risk_scores[sliderHour])}</strong></div>`;
+      ? `<div>Risk at ETA: <strong>${cp.risk_level}</strong></div>`
+      : `<div>Risk at +${sliderHour}h: <strong>${riskName(at.score)}</strong> · at ETA: <strong>${cp.risk_level}</strong></div>`;
   return `
     <div class="checkpoint-popup">
       <div><strong>Mile ${cp.distance_miles.toFixed(1)}</strong> · ETA ${formatEta(cp.eta_iso)}</div>
-      <div>Wind: ${cp.wind_mph.toFixed(1)} mph</div>
-      <div>Rain: ${cp.rain_in_hr.toFixed(2)} in/hr</div>
-      <div>Snow: ${cp.snow_in_hr.toFixed(2)} in/hr</div>
-      <div>Risk at ETA: <strong>${cp.risk_level}</strong></div>
-      ${sliderLine}
+      ${weatherHeading}
+      <div>Wind: ${at.wind_mph.toFixed(1)} mph</div>
+      <div>Rain: ${at.rain_in_hr.toFixed(2)} in/hr</div>
+      <div>Snow: ${at.snow_in_hr.toFixed(2)} in/hr</div>
+      ${etaRiskLine}
     </div>`;
 }
 

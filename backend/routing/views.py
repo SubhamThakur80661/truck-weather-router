@@ -32,13 +32,6 @@ def _iso(moment):
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _risk_at(forecast, moment, load_weight_lb):
-    weather = services.weather_at(forecast, moment)
-    return risk.checkpoint_risk(
-        weather["wind_mph"], weather["rain_in_hr"], weather["snow_in_hr"], load_weight_lb
-    )
-
-
 @api_view(["POST"])
 def plan_route(request):
     serializer = PlanRouteSerializer(data=request.data)
@@ -117,11 +110,33 @@ def plan_route(request):
             cp["snow_in_hr"] = round(eta_weather["snow_in_hr"], 2)
             cp["risk_score"] = score
             cp["risk_level"] = risk.LEVEL_NAMES[score]
-            # Risk at departure+0h .. departure+48h for the forecast slider.
-            cp["hourly_risk_scores"] = [
-                _risk_at(forecast, departure + timedelta(hours=offset), load_weight_lb)
-                for offset in range(SLIDER_HOURS)
-            ]
+            # Weather + risk at departure+0h .. departure+48h for the
+            # forecast slider. The slider re-renders weather values and
+            # route aggregates from these, so scores alone are not enough:
+            # the UI must never pair slider-hour risk with ETA weather.
+            hourly_weather = []
+            hourly_scores = []
+            for offset in range(SLIDER_HOURS):
+                weather = services.weather_at(
+                    forecast, departure + timedelta(hours=offset)
+                )
+                hourly_weather.append(
+                    {
+                        "wind_mph": round(weather["wind_mph"], 1),
+                        "rain_in_hr": round(weather["rain_in_hr"], 3),
+                        "snow_in_hr": round(weather["snow_in_hr"], 2),
+                    }
+                )
+                hourly_scores.append(
+                    risk.checkpoint_risk(
+                        weather["wind_mph"],
+                        weather["rain_in_hr"],
+                        weather["snow_in_hr"],
+                        load_weight_lb,
+                    )
+                )
+            cp["hourly_weather"] = hourly_weather
+            cp["hourly_risk_scores"] = hourly_scores
         route["summary"] = risk.summarise_route(
             route["checkpoints"], route["distance_miles"], route["duration_seconds"]
         )
