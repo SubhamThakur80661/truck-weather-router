@@ -5,7 +5,7 @@ import { checkpointAt, formatEta, riskColor, riskName, worstCheckpoint } from ".
  * risk both follow the forecast slider when active (ETA values otherwise),
  * so a row never pairs slider-hour risk with ETA weather.
  */
-export default function CheckpointList({ route, sliderHour }) {
+export default function CheckpointList({ route, sliderHour, onHoverCheckpoint, onFocusCheckpoint }) {
   if (!route) return null;
   const worst = worstCheckpoint(route, sliderHour);
   return (
@@ -38,7 +38,15 @@ export default function CheckpointList({ route, sliderHour }) {
           {route.checkpoints.map((cp, index) => {
             const at = checkpointAt(cp, sliderHour);
             return (
-              <tr key={index} style={{ animationDelay: `${Math.min(index, 14) * 28}ms` }}>
+              <tr
+                key={index}
+                style={{ animationDelay: `${Math.min(index, 14) * 28}ms` }}
+                className="checkpoint-row"
+                onMouseEnter={() => onHoverCheckpoint?.(cp.distance_miles)}
+                onMouseLeave={() => onHoverCheckpoint?.(null)}
+                onClick={() => onFocusCheckpoint?.(cp.distance_miles)}
+                title="Click to fly to this checkpoint on the map"
+              >
                 <td>{cp.distance_miles.toFixed(0)}</td>
                 <td>{formatEta(cp.eta_iso)}</td>
                 <td>{at.wind_mph.toFixed(0)} mph</td>

@@ -67,7 +67,36 @@ function RiskChip({ level, score }) {
   );
 }
 
-export default function RouteCards({ routes, selectedId, onSelect, sliderHour }) {
+/**
+ * Animated semicircular gauge for average risk (1–5). The arc sweeps to
+ * the exact value with a CSS transition; the number beside it stays exact.
+ */
+function RiskGauge({ avgRisk }) {
+  const fraction = Math.min(1, Math.max(0, (avgRisk - 1) / 4));
+  const arcLength = Math.PI * 26; // r=26 semicircle
+  const color = riskColor(Math.min(5, Math.max(1, Math.round(avgRisk))));
+  return (
+    <div className="risk-gauge" aria-hidden="true">
+      <svg viewBox="0 0 64 38" width="64" height="38">
+        <path d="M6 34 A26 26 0 0 1 58 34" fill="none" stroke="#e3eaf2" strokeWidth="6" strokeLinecap="round" />
+        <path
+          d="M6 34 A26 26 0 0 1 58 34"
+          fill="none"
+          stroke={color}
+          strokeWidth="6"
+          strokeLinecap="round"
+          strokeDasharray={arcLength}
+          strokeDashoffset={arcLength * (1 - fraction)}
+          className="risk-gauge-arc"
+        />
+      </svg>
+      <span className="risk-gauge-value">{avgRisk.toFixed(2)}</span>
+      <span className="risk-gauge-label">avg risk / 5</span>
+    </div>
+  );
+}
+
+export default function RouteCards({ routes, selectedId, onSelect, sliderHour, onHoverRoute }) {
   const explanation = explainRecommendation(routes);
   return (
     <div className="route-cards">
@@ -83,11 +112,16 @@ export default function RouteCards({ routes, selectedId, onSelect, sliderHour })
             className={`route-card${selected ? " selected" : ""}`}
             style={{ animationDelay: `${index * 70}ms` }}
             onClick={() => onSelect(route.id)}
+            onMouseEnter={() => onHoverRoute?.(route.id)}
+            onMouseLeave={() => onHoverRoute?.(null)}
+            onFocus={() => onHoverRoute?.(route.id)}
+            onBlur={() => onHoverRoute?.(null)}
           >
             <div className="route-card-head">
               <span className="route-card-title">Route {route.id}</span>
               {route.recommended && <span className="recommended-badge">Recommended</span>}
               <RiskChip level={s.max_risk_level} score={s.max_risk_score} />
+              <RiskGauge avgRisk={s.avg_risk} />
             </div>
 
             <div className="route-card-big">
@@ -115,9 +149,6 @@ export default function RouteCards({ routes, selectedId, onSelect, sliderHour })
             <div className="route-card-stats">
               <span>{s.distance_miles.toFixed(1)} mi</span>
               <span>{s.checkpoint_count} checkpoints</span>
-              <span>
-                Avg risk: <strong>{s.avg_risk.toFixed(2)} of 5</strong>
-              </span>
             </div>
 
             {sliderHour !== null && (

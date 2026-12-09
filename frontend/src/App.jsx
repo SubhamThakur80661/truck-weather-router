@@ -6,6 +6,7 @@ import MapView from "./components/MapView";
 import ErrorBoundary from "./components/ErrorBoundary";
 import RouteCards from "./components/RouteCards";
 import RouteForm from "./components/RouteForm";
+import TimelineScrubber from "./components/TimelineScrubber";
 import { RISK_LEVELS } from "./risk";
 
 function defaultDeparture() {
@@ -38,7 +39,18 @@ export default function App() {
   // Incremented per successful plan; keying results on it replays the
   // entrance cascade for each new answer (and only then).
   const [planCount, setPlanCount] = useState(0);
+  // Cross-surface interactivity: card hover previews its route on the map,
+  // checkpoint-row hover grows its marker, timeline/table clicks fly to it.
+  const [hoverRouteId, setHoverRouteId] = useState(null);
+  const [highlightCheckpoint, setHighlightCheckpoint] = useState(null);
+  const [focusCheckpoint, setFocusCheckpoint] = useState(null);
+  const focusNonceRef = useRef(0);
   const resultsRef = useRef(null);
+
+  const focusOnCheckpoint = (distance) => {
+    focusNonceRef.current += 1;
+    setFocusCheckpoint({ distance, nonce: focusNonceRef.current });
+  };
 
   // Bring fresh results into view so the checkpoint table is never hunted for.
   useEffect(() => {
@@ -91,6 +103,11 @@ export default function App() {
   return (
     <div className="app">
       <header className="app-header">
+        <div className="header-sky" aria-hidden="true">
+          <span className="cloud cloud-a" />
+          <span className="cloud cloud-b" />
+          <span className="cloud cloud-c" />
+        </div>
         <p className="header-eyebrow">Mile-by-mile weather risk</p>
         <h1>Weather-Aware Truck Routing</h1>
         <p>Compare routes by the weather your truck will actually meet, mile by mile.</p>
@@ -110,7 +127,7 @@ export default function App() {
                   {note}
                 </div>
               ))}
-              <RouteCards routes={routes} selectedId={selectedRoute?.id} onSelect={setSelectedId} sliderHour={sliderHour} />
+              <RouteCards routes={routes} selectedId={selectedRoute?.id} onSelect={setSelectedId} sliderHour={sliderHour} onHoverRoute={setHoverRouteId} />
 
               <details className="risk-details">
                 <summary>How the risk score works</summary>
@@ -163,12 +180,14 @@ export default function App() {
                   max="48"
                   step="1"
                   value={sliderHour ?? 0}
+                  aria-label="Forecast hour offset, 0 to 48 hours. Use arrow keys to step."
                   onChange={(event) => setSliderHour(Number(event.target.value))}
                 />
                 <div className="slider-label">{sliderLabel}</div>
+                <TimelineScrubber route={selectedRoute} sliderHour={sliderHour} onFocusCheckpoint={focusOnCheckpoint} />
               </div>
 
-              <CheckpointList route={selectedRoute} sliderHour={sliderHour} />
+              <CheckpointList route={selectedRoute} sliderHour={sliderHour} onHoverCheckpoint={setHighlightCheckpoint} onFocusCheckpoint={focusOnCheckpoint} />
             </div>
           )}
 
@@ -189,6 +208,9 @@ export default function App() {
               meta={result?.meta ?? null}
               loading={loading}
               onSelectRoute={setSelectedId}
+              hoverRouteId={hoverRouteId}
+              highlightCheckpoint={highlightCheckpoint}
+              focusCheckpoint={focusCheckpoint}
             />
           </ErrorBoundary>
         </main>

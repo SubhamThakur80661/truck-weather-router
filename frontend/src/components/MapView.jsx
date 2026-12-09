@@ -19,6 +19,28 @@ import { HEAT_GRADIENT, RISK_LEVELS, checkpointAt, formatEta, heatIntensity, ris
 
 const ROUTE_COLORS = { selected: "#1565c0", recommended: "#1565c0", other: "#8a94a6" };
 
+const STREET_TILES = {
+  url: "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+  options: {
+    maxZoom: 18,
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+  },
+};
+// Esri World Imagery (free, no key) + reference labels so roads/places stay
+// readable over the photography, Google-hybrid style.
+const SATELLITE_TILES = {
+  url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+  options: {
+    maxZoom: 18,
+    attribution:
+      "Imagery &copy; Esri, Maxar, Earthstar Geographics, and the GIS User Community",
+  },
+};
+const SATELLITE_LABELS = {
+  url: "https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}",
+  options: { maxZoom: 18, attribution: "Labels &copy; Esri" },
+};
+
 const REDUCED_MOTION =
   typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
@@ -72,7 +94,7 @@ function popupHtml(cp, sliderHour) {
     </div>`;
 }
 
-export default function MapView({ routes, selectedId, sliderHour, meta, loading, onSelectRoute }) {
+export default function MapView({ routes, selectedId, sliderHour, meta, loading, onSelectRoute, hoverRouteId, highlightCheckpoint, focusCheckpoint }) {
   const containerRef = useRef(null);
   const mapRef = useRef(null);
   const layersRef = useRef({ routes: null, checkpoints: null, heat: null, endpoints: null });
@@ -82,7 +104,10 @@ export default function MapView({ routes, selectedId, sliderHour, meta, loading,
   const openCheckpointRef = useRef(null);
   const markersRef = useRef(new Map());
   const linesRef = useRef(new Map());
+  const casingsRef = useRef(new Map());
+  const basemapRef = useRef({ streets: null, satellite: null, labels: null });
   const [heatReady, setHeatReady] = useState(false);
+  const [basemap, setBasemap] = useState("streets");
 
   // Initialise the map once; add the heat layer when its plugin arrives.
   // SVG renderer (Leaflet default) enables the stroke draw-in animation;
@@ -93,11 +118,13 @@ export default function MapView({ routes, selectedId, sliderHour, meta, loading,
       minZoom: 4,
       maxBounds: L.latLngBounds([15, -170], [72, -50]),
       maxBoundsViscosity: 0.8,
+      zoomControl: false, // replaced by the Google-style nav stack below
     }).setView([39.5, -98.35], 4);
-    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
-      maxZoom: 18,
-      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+    basemapRef.current.streets = L.tileLayer(STREET_TILES.url, {
+      ...STREET_TILES.options,
+      zIndex: 1,
     }).addTo(map);
+    L.control.scale({ position: "bottomleft", imperial: true, metric: false }).addTo(map);
     layersRef.current.routes = L.layerGroup().addTo(map);
     layersRef.current.checkpoints = L.layerGroup().addTo(map);
     layersRef.current.endpoints = L.layerGroup().addTo(map);
@@ -123,6 +150,36 @@ export default function MapView({ routes, selectedId, sliderHour, meta, loading,
     };
   }, []);
 
+  // Basemap toggle (Map | Satellite). Only tile layers swap — routes,
+  // markers, slider state, popups and draw-in state are untouched.
+  // Satellite gets a white casing under each route + darker marker
+  // outlines so the data stays readable over photography.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const layers = basemapRef.current;
+    if (basemap === "satellite") {
+      if (layers.streets && map.hasLayer(layers.streets)) map.removeLayer(layers.streets);
+      if (!layers.satellite) {
+        layers.satellite = L.tileLayer(SATELLITE_TILES.url, { ...SATELLITE_TILES.options, zIndex: 1 });
+        layers.labels = L.tileLayer(SATELLITE_LABELS.url, { ...SATELLITE_LABELS.options, zIndex: 2 });
+      }
+      layers.satellite.addTo(map);
+      layers.labels.addTo(map);
+    } else {
+      if (layers.satellite && map.hasLayer(layers.satellite)) map.removeLayer(layers.satellite);
+      if (layers.labels && map.hasLayer(layers.labels)) map.removeLayer(layers.labels);
+      if (layers.streets && !map.hasLayer(layers.streets)) layers.streets.addTo(map);
+    }
+    const satellite = basemap === "satellite";
+    casingsRef.current.forEach((casing) => {
+      casing.setStyle({ opacity: satellite ? 0.9 : 0 });
+    });
+    markersRef.current.forEach((marker) => {
+      marker.setStyle({ color: satellite ? "#10243e" : "#ffffff", weight: satellite ? 2 : 1.5 });
+    });
+  }, [basemap]);
+
   // Draw route polylines + endpoints; fit the map when new data arrives.
   useEffect(() => {
     const map = mapRef.current;
@@ -131,10 +188,21 @@ export default function MapView({ routes, selectedId, sliderHour, meta, loading,
     routeLayer.clearLayers();
     endpoints.clearLayers();
     linesRef.current.clear();
+    casingsRef.current.clear();
 
     const bounds = L.latLngBounds([]);
     routes.forEach((route) => {
       const selected = route.id === selectedId;
+      // White casing under the route: invisible on streets, shown on
+      // satellite so the line keeps contrast over dark imagery.
+      const casing = L.polyline(route.geometry, {
+        color: "#ffffff",
+        weight: selected ? 10 : 6,
+        opacity: basemap === "satellite" ? 0.9 : 0,
+        interactive: false,
+      });
+      casing.addTo(routeLayer);
+      casingsRef.current.set(route.id, casing);
       const line = L.polyline(route.geometry, {
         color: selected ? ROUTE_COLORS.selected : ROUTE_COLORS.other,
         weight: selected ? 6 : 3,
@@ -186,6 +254,7 @@ export default function MapView({ routes, selectedId, sliderHour, meta, loading,
     const { routes: routeLayer } = layersRef.current;
     if (!routeLayer) return;
     routeLayer.eachLayer((layer) => {
+      if (layer.routeId === undefined) return; // casings handled below
       const selected = layer.routeId === selectedId;
       layer.setStyle({
         color: selected ? ROUTE_COLORS.selected : ROUTE_COLORS.other,
@@ -197,7 +266,57 @@ export default function MapView({ routes, selectedId, sliderHour, meta, loading,
         drawIn(layer, 550);
       }
     });
+    casingsRef.current.forEach((casing, routeId) => {
+      casing.setStyle({ weight: routeId === selectedId ? 10 : 6 });
+    });
+    // Fly to the newly selected route so the eye travels with the switch
+    // (instant under reduced motion).
+    const map = mapRef.current;
+    const selectedLine = linesRef.current.get(selectedId);
+    if (map && selectedLine) {
+      map.flyToBounds(selectedLine.getBounds().pad(0.08), {
+        duration: REDUCED_MOTION ? 0 : 0.9,
+      });
+    }
   }, [routes, selectedId]);
+
+  // Hover preview: emphasise the hovered card's route without switching.
+  useEffect(() => {
+    linesRef.current.forEach((line, routeId) => {
+      const selected = routeId === selectedId;
+      if (hoverRouteId === null || hoverRouteId === undefined) {
+        line.setStyle({
+          color: selected ? ROUTE_COLORS.selected : ROUTE_COLORS.other,
+          weight: selected ? 6 : 3,
+          opacity: selected ? 0.95 : 0.55,
+        });
+      } else if (routeId === hoverRouteId) {
+        line.setStyle({ color: ROUTE_COLORS.selected, weight: 8, opacity: 1 });
+        line.bringToFront();
+      } else {
+        line.setStyle({ weight: 3, opacity: 0.35 });
+      }
+    });
+  }, [hoverRouteId, selectedId, routes]);
+
+  // Checkpoint row hover → grow its marker so the eye finds it.
+  useEffect(() => {
+    markersRef.current.forEach((marker, distance) => {
+      marker.setRadius(distance === highlightCheckpoint ? 10 : 6);
+      if (distance === highlightCheckpoint) marker.bringToFront();
+    });
+  }, [highlightCheckpoint, routes, selectedId]);
+
+  // Timeline/table click → fly to the checkpoint and open its popup.
+  useEffect(() => {
+    if (!focusCheckpoint) return;
+    const map = mapRef.current;
+    const marker = markersRef.current.get(focusCheckpoint.distance);
+    if (!map || !marker) return;
+    const latlng = marker.getLatLng();
+    map.flyTo(latlng, Math.max(map.getZoom(), 8), { duration: REDUCED_MOTION ? 0 : 0.9 });
+    marker.openPopup();
+  }, [focusCheckpoint]);
 
   // Create checkpoint markers for the selected route. Markers persist
   // across slider moves so their colours can morph (next effect).
@@ -214,8 +333,8 @@ export default function MapView({ routes, selectedId, sliderHour, meta, loading,
       const score = checkpointScore(cp, sliderHour);
       const marker = L.circleMarker([cp.lat, cp.lng], {
         radius: 6,
-        color: "#ffffff",
-        weight: 1.5,
+        color: basemap === "satellite" ? "#10243e" : "#ffffff",
+        weight: basemap === "satellite" ? 2 : 1.5,
         fillColor: riskColor(score),
         fillOpacity: 0.95,
       })
@@ -280,11 +399,41 @@ export default function MapView({ routes, selectedId, sliderHour, meta, loading,
     <div className="map-wrap">
       <div ref={containerRef} className="map" />
       {loading && <div className="map-loading-overlay" aria-hidden="true" />}
-      {routes.length > 0 && (
-        <button type="button" className="fit-button" onClick={fitRoute}>
-          Fit route
+      <div className="basemap-toggle" role="group" aria-label="Map style">
+        <button
+          type="button"
+          className={basemap === "streets" ? "active" : ""}
+          aria-pressed={basemap === "streets"}
+          onClick={() => setBasemap("streets")}
+        >
+          <span className="basemap-swatch swatch-map" aria-hidden="true" />
+          Map
         </button>
-      )}
+        <button
+          type="button"
+          className={basemap === "satellite" ? "active" : ""}
+          aria-pressed={basemap === "satellite"}
+          onClick={() => setBasemap("satellite")}
+        >
+          <span className="basemap-swatch swatch-satellite" aria-hidden="true" />
+          Satellite
+        </button>
+      </div>
+      <div className="map-nav" role="group" aria-label="Map navigation">
+        <button type="button" className="map-nav-btn" aria-label="Zoom in" title="Zoom in"
+          onClick={() => mapRef.current?.zoomIn()}>
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6z" fill="currentColor" /></svg>
+        </button>
+        <button type="button" className="map-nav-btn" aria-label="Zoom out" title="Zoom out"
+          onClick={() => mapRef.current?.zoomOut()}>
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M5 11h14v2H5z" fill="currentColor" /></svg>
+        </button>
+        {routes.length > 0 && (
+          <button type="button" className="map-nav-btn fit-button" aria-label="Fit route" title="Fit route" onClick={fitRoute}>
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 2a1 1 0 0 1 1 1v2.06A7 7 0 0 1 18.94 11H21a1 1 0 0 1 0 2h-2.06A7 7 0 0 1 13 18.94V21a1 1 0 0 1-2 0v-2.06A7 7 0 0 1 5.06 13H3a1 1 0 0 1 0-2h2.06A7 7 0 0 1 11 5.06V3a1 1 0 0 1 1-1zm0 5a5 5 0 1 0 0 10 5 5 0 0 0 0-10zm0 3.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3z" fill="currentColor" /></svg>
+          </button>
+        )}
+      </div>
       <div className="map-legend">
         <strong>Weather risk (1–5)</strong>
         {RISK_LEVELS.map((level) => (
