@@ -395,6 +395,43 @@ class PlanRouteApiTests(TestCase):
                 )
                 self.assertGreater(cp["hourly_risk_scores"][24], cp["hourly_risk_scores"][0])
 
+    @patch("routing.services.fetch_weather")
+    @patch("routing.services.get_routes")
+    @patch("routing.services.geocode")
+    def test_missing_forecast_values_surface_as_unknown(
+        self, mock_geocode, mock_routes, mock_weather
+    ):
+        """Provider nulls must reach the client as Unknown, not calm Low."""
+        mock_geocode.side_effect = self._geocode_side_effect
+        mock_routes.return_value = [_fake_route(925.0, 48_600)]
+
+        def null_forecasts(coordinates):
+            base = datetime(2026, 12, 7, 0, 0, tzinfo=timezone.utc)
+            return [
+                {
+                    "times": [base + timedelta(hours=h) for h in range(168)],
+                    "wind_mph": [None] * 168,
+                    "rain_in_hr": [0.0] * 168,
+                    "snow_in_hr": [0.0] * 168,
+                }
+                for _ in coordinates
+            ]
+
+        mock_weather.side_effect = null_forecasts
+        response = self.client.post("/api/plan-route/", self.payload, format="json")
+        self.assertEqual(response.status_code, 200)
+
+        data = response.json()
+        self.assertIn("forecast_fetched_at", data["meta"])
+        self.assertIn("weather_provider", data["meta"])
+        for route in data["routes"]:
+            self.assertEqual(route["summary"]["max_risk_level"], "Unknown")
+            self.assertGreater(route["summary"]["unknown_miles"], 0)
+            for cp in route["checkpoints"]:
+                self.assertIsNone(cp["wind_mph"])
+                self.assertEqual(cp["risk_level"], "Unknown")
+                self.assertEqual(cp["risk_score"], risk.UNKNOWN)
+
     @patch("routing.services.geocode", side_effect=services.GeocodeError("not found"))
     def test_geocode_failure_is_400(self, mock_geocode):
         response = self.client.post("/api/plan-route/", self.payload, format="json")
@@ -417,6 +454,124 @@ class PlanRouteApiTests(TestCase):
         response = self.client.get("/api/health/")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"status": "ok"})
+
+
+class AuditBoundaryTests(SimpleTestCase):
+    """Exact boundary cases from the assignment risk table (audit §7D).
+
+    Wind: Low <25 | Moderate 25-34 | High 35-44 | Severe 45-54 | No Travel >=55
+    Rain: No Travel >1.00 in/hr. Snow: No Travel >3.00 in/hr.
+    Load: 45-54 mph + >30,000 lb -> No Travel; 35-44 mph + >40,000 lb -> Severe.
+    """
+
+    def test_wind_55_no_travel_any_load(self):
+        for load in (0, 20_000, 30_000, 45_000):
+            self.assertEqual(risk.wind_risk(55, load), risk.NO_TRAVEL)
+
+    def test_wind_45_load_31000_no_travel(self):
+        self.assertEqual(risk.wind_risk(45, 31_000), risk.NO_TRAVEL)
+
+    def test_wind_45_load_30000_severe(self):
+        # Exactly 30,000 lb is not ">30,000", so it stays Severe.
+        self.assertEqual(risk.wind_risk(45, 30_000), risk.SEVERE)
+
+    def test_wind_35_load_40001_severe(self):
+        self.assertEqual(risk.wind_risk(35, 40_001), risk.SEVERE)
+
+    def test_wind_35_load_40000_high(self):
+        # Exactly 40,000 lb is not ">40,000", so it stays High.
+        self.assertEqual(risk.wind_risk(35, 40_000), risk.HIGH)
+
+    def test_rain_above_1_no_travel_at_1_severe(self):
+        self.assertEqual(risk.rain_risk(1.01), risk.NO_TRAVEL)
+        self.assertEqual(risk.rain_risk(1.00), risk.SEVERE)
+
+    def test_snow_above_3_no_travel_at_3_severe(self):
+        self.assertEqual(risk.snow_risk(3.01), risk.NO_TRAVEL)
+        self.assertEqual(risk.snow_risk(3.00), risk.SEVERE)
+
+    def test_checkpoint_level_boundaries_combine(self):
+        # 45 mph + 31,000 lb dominates even with dry, snow-free weather.
+        self.assertEqual(risk.checkpoint_risk(45, 0.0, 0.0, 31_000), risk.NO_TRAVEL)
+        self.assertEqual(risk.checkpoint_risk(35, 0.0, 0.0, 40_001), risk.SEVERE)
+        self.assertEqual(risk.checkpoint_risk(35, 0.0, 0.0, 40_000), risk.HIGH)
+
+
+class MissingForecastTests(SimpleTestCase):
+    """Missing forecast data must classify as Unknown, never Low."""
+
+    def test_missing_component_is_unknown(self):
+        self.assertEqual(risk.checkpoint_risk(None, 0.0, 0.0, LIGHT_LOAD), risk.UNKNOWN)
+        self.assertEqual(risk.checkpoint_risk(10, None, 0.0, LIGHT_LOAD), risk.UNKNOWN)
+        self.assertEqual(risk.checkpoint_risk(10, 0.0, None, LIGHT_LOAD), risk.UNKNOWN)
+
+    def test_weather_at_returns_none_for_missing_series(self):
+        base = datetime(2026, 12, 7, 0, 0, tzinfo=timezone.utc)
+        forecast = {
+            "times": [base + timedelta(hours=h) for h in range(24)],
+            "wind_mph": [None] * 24,
+            "rain_in_hr": [0.0] * 24,
+            "snow_in_hr": [],
+        }
+        weather = services.weather_at(forecast, base + timedelta(hours=3))
+        self.assertIsNone(weather["wind_mph"])
+        self.assertIsNone(weather["snow_in_hr"])
+        self.assertEqual(
+            risk.checkpoint_risk(
+                weather["wind_mph"], weather["rain_in_hr"], weather["snow_in_hr"], LIGHT_LOAD
+            ),
+            risk.UNKNOWN,
+        )
+
+    def test_summary_excludes_unknown_from_average(self):
+        checkpoints = [
+            {"distance_miles": 0.0, "risk_score": risk.LOW},
+            {"distance_miles": 25.0, "risk_score": risk.UNKNOWN},
+            {"distance_miles": 50.0, "risk_score": risk.LOW},
+        ]
+        summary = risk.summarise_route(checkpoints, 50.0, 3600)
+        self.assertEqual(summary["unknown_miles"], 25.0)
+        self.assertEqual(summary["avg_risk"], 1.0)  # known miles only
+        self.assertEqual(summary["max_risk_level"], "Low")
+        # Ranking average counts unknown as High: (1*25 + 3*25) / 50 = 2.0.
+        self.assertEqual(summary["ranking_avg_risk"], 2.0)
+        self.assertEqual(summary["elevated_pct"], 0.0)
+
+    def test_all_unknown_route_loses_to_known_low_route(self):
+        unknown_route = {
+            "summary": risk.summarise_route(
+                [
+                    {"distance_miles": 0.0, "risk_score": risk.UNKNOWN},
+                    {"distance_miles": 50.0, "risk_score": risk.UNKNOWN},
+                ],
+                50.0,
+                3600,
+            )
+        }
+        low_route = {
+            "summary": risk.summarise_route(
+                [
+                    {"distance_miles": 0.0, "risk_score": risk.LOW},
+                    {"distance_miles": 50.0, "risk_score": risk.LOW},
+                ],
+                50.0,
+                7200,  # slower, but its weather is actually known
+            )
+        }
+        ordered = risk.rank_routes([unknown_route, low_route])
+        self.assertIs(ordered[0], low_route)
+        self.assertEqual(unknown_route["summary"]["max_risk_level"], "Unknown")
+
+    def test_elevated_pct_counts_moderate_and_worse(self):
+        checkpoints = [
+            {"distance_miles": 0.0, "risk_score": risk.MODERATE},
+            {"distance_miles": 25.0, "risk_score": risk.LOW},
+            {"distance_miles": 50.0, "risk_score": risk.SEVERE},
+            {"distance_miles": 100.0, "risk_score": risk.LOW},
+        ]
+        summary = risk.summarise_route(checkpoints, 100.0, 7200)
+        # Segments: 25 Moderate + 25 Low + 50 Severe -> 75% elevated.
+        self.assertEqual(summary["elevated_pct"], 75.0)
 
 
 class ProviderFallbackTests(SimpleTestCase):

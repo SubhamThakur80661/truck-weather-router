@@ -15,7 +15,7 @@ function loadHeatPlugin() {
   return heatPluginPromise;
 }
 
-import { HEAT_GRADIENT, RISK_LEVELS, checkpointAt, formatEta, heatIntensity, riskColor, riskName } from "../risk";
+import { HEAT_GRADIENT, RISK_LEVELS, checkpointAt, formatEta, heatIntensity, riskColor, riskName, shiftedEtaIso } from "../risk";
 
 const ROUTE_COLORS = { selected: "#1565c0", recommended: "#1565c0", other: "#8a94a6" };
 
@@ -71,30 +71,36 @@ function drawIn(line, durationMs) {
   setTimeout(clear, durationMs + 120);
 }
 
-function checkpointScore(cp, sliderHour) {
-  return checkpointAt(cp, sliderHour).score;
+function checkpointScore(cp, sliderHour, departureOffset, departureIso) {
+  return checkpointAt(cp, sliderHour, departureOffset, departureIso).score;
 }
 
-function popupHtml(cp, sliderHour) {
-  const at = checkpointAt(cp, sliderHour);
+function popupValue(value, digits) {
+  return value === null || value === undefined ? "—" : value.toFixed(digits);
+}
+
+function popupHtml(cp, sliderHour, departureOffset, departureIso) {
+  const at = checkpointAt(cp, sliderHour, departureOffset, departureIso);
+  const etaAt = checkpointAt(cp, null, departureOffset, departureIso);
   const weatherHeading =
     sliderHour === null ? "" : `<div>Weather at +${sliderHour}h forecast:</div>`;
   const etaRiskLine =
     sliderHour === null
-      ? `<div>Risk at ETA: <strong>${cp.risk_level}</strong></div>`
-      : `<div>Risk at +${sliderHour}h: <strong>${riskName(at.score)}</strong> · at ETA: <strong>${cp.risk_level}</strong></div>`;
+      ? `<div>Risk at ETA: <strong>${riskName(etaAt.score)}</strong></div>`
+      : `<div>Risk at +${sliderHour}h: <strong>${riskName(at.score)}</strong> · at ETA: <strong>${riskName(etaAt.score)}</strong></div>`;
   return `
     <div class="checkpoint-popup">
-      <div><strong>Mile ${cp.distance_miles.toFixed(1)}</strong> · ETA ${formatEta(cp.eta_iso)}</div>
+      <div><strong>Mile ${cp.distance_miles.toFixed(1)}</strong> · ETA ${formatEta(shiftedEtaIso(cp, departureOffset))}</div>
       ${weatherHeading}
-      <div>Wind: ${at.wind_mph.toFixed(1)} mph</div>
-      <div>Rain: ${at.rain_in_hr.toFixed(2)} in/hr</div>
-      <div>Snow: ${at.snow_in_hr.toFixed(2)} in/hr</div>
+      <div>Wind: ${popupValue(at.wind_mph, 1)} mph</div>
+      <div>Rain: ${popupValue(at.rain_in_hr, 2)} in/hr</div>
+      <div>Snow: ${popupValue(at.snow_in_hr, 2)} in/hr</div>
       ${etaRiskLine}
     </div>`;
 }
 
-export default function MapView({ routes, selectedId, sliderHour, meta, loading, onSelectRoute, hoverRouteId, highlightCheckpoint, focusCheckpoint }) {
+export default function MapView({ routes, selectedId, sliderHour, meta, loading, onSelectRoute, hoverRouteId, highlightCheckpoint, focusCheckpoint, departureOffset = 0 }) {
+  const departureIso = meta?.departure_datetime ?? null;
   const containerRef = useRef(null);
   const mapRef = useRef(null);
   const layersRef = useRef({ routes: null, checkpoints: null, heat: null, endpoints: null });
@@ -330,7 +336,7 @@ export default function MapView({ routes, selectedId, sliderHour, meta, loading,
     if (!route) return;
 
     route.checkpoints.forEach((cp) => {
-      const score = checkpointScore(cp, sliderHour);
+      const score = checkpointScore(cp, sliderHour, departureOffset, departureIso);
       const marker = L.circleMarker([cp.lat, cp.lng], {
         radius: 6,
         color: basemap === "satellite" ? "#10243e" : "#ffffff",
@@ -338,7 +344,7 @@ export default function MapView({ routes, selectedId, sliderHour, meta, loading,
         fillColor: riskColor(score),
         fillOpacity: 0.95,
       })
-        .bindPopup(popupHtml(cp, sliderHour))
+        .bindPopup(popupHtml(cp, sliderHour, departureOffset, departureIso))
         .addTo(checkpointLayer);
       marker.on("popupopen", () => {
         openCheckpointRef.current = cp.distance_miles;
@@ -371,7 +377,7 @@ export default function MapView({ routes, selectedId, sliderHour, meta, loading,
       const heatPoints = route.checkpoints.map((cp) => [
         cp.lat,
         cp.lng,
-        heatIntensity(checkpointScore(cp, sliderHour)),
+        heatIntensity(checkpointScore(cp, sliderHour, departureOffset, departureIso)),
       ]);
       heat.setLatLngs(heatPoints);
     }
@@ -379,15 +385,15 @@ export default function MapView({ routes, selectedId, sliderHour, meta, loading,
     route.checkpoints.forEach((cp) => {
       const marker = markersRef.current.get(cp.distance_miles);
       if (!marker) return;
-      marker.setStyle({ fillColor: riskColor(checkpointScore(cp, sliderHour)) });
-      marker.setPopupContent(popupHtml(cp, sliderHour));
+      marker.setStyle({ fillColor: riskColor(checkpointScore(cp, sliderHour, departureOffset, departureIso)) });
+      marker.setPopupContent(popupHtml(cp, sliderHour, departureOffset, departureIso));
     });
 
     if (openCheckpointRef.current !== null) {
       const open = markersRef.current.get(openCheckpointRef.current);
       if (open && !open.isPopupOpen()) open.openPopup();
     }
-  }, [routes, selectedId, sliderHour, heatReady]);
+  }, [routes, selectedId, sliderHour, heatReady, departureOffset, departureIso]);
 
   function fitRoute() {
     if (mapRef.current && boundsRef.current) {

@@ -1,26 +1,33 @@
-import { checkpointAt, formatEta, riskColor, riskName, worstCheckpoint } from "../risk";
+import { checkpointAt, formatEta, riskColor, riskName, shiftedEtaIso, worstCheckpoint } from "../risk";
+
+function fmt(value, digits, suffix) {
+  return value === null || value === undefined ? "—" : `${value.toFixed(digits)}${suffix}`;
+}
 
 /**
  * Scrollable checkpoint table for the selected route. Weather values and
  * risk both follow the forecast slider when active (ETA values otherwise),
- * so a row never pairs slider-hour risk with ETA weather.
+ * so a row never pairs slider-hour risk with ETA weather. An applied
+ * departure shift moves every ETA — and its weather — by that many hours.
+ * Missing forecast values render as "—" with risk Unknown.
  */
-export default function CheckpointList({ route, sliderHour, onHoverCheckpoint, onFocusCheckpoint }) {
+export default function CheckpointList({ route, sliderHour, onHoverCheckpoint, onFocusCheckpoint, departureOffset = 0, departureIso = null }) {
   if (!route) return null;
-  const worst = worstCheckpoint(route, sliderHour);
+  const worst = worstCheckpoint(route, sliderHour, departureOffset, departureIso);
   return (
     <div className="checkpoint-list" id="checkpoint-list">
       <h3>
         Route {route.id} checkpoints
         {sliderHour !== null && <span className="checkpoint-mode"> — weather at +{sliderHour}h forecast</span>}
+        {departureOffset > 0 && <span className="checkpoint-mode"> — departing +{departureOffset}h</span>}
       </h3>
       {worst && (
         <p className="worst-callout">
           Worst weather: <strong>mile {worst.cp.distance_miles.toFixed(0)}</strong> —{" "}
           <span className="risk-dot" style={{ backgroundColor: riskColor(worst.at.score) }} />
-          <strong>{riskName(worst.at.score)}</strong> (wind {worst.at.wind_mph.toFixed(0)} mph, rain{" "}
-          {worst.at.rain_in_hr.toFixed(2)}″/h, snow {worst.at.snow_in_hr.toFixed(1)}″/h)
-          {sliderHour === null ? ` at ETA ${formatEta(worst.cp.eta_iso)}` : ` at +${sliderHour}h`}.
+          <strong>{riskName(worst.at.score)}</strong> (wind {fmt(worst.at.wind_mph, 0, " mph")}, rain{" "}
+          {fmt(worst.at.rain_in_hr, 2, "″/h")}, snow {fmt(worst.at.snow_in_hr, 1, "″/h")})
+          {sliderHour === null ? ` at ETA ${formatEta(shiftedEtaIso(worst.cp, departureOffset))}` : ` at +${sliderHour}h`}.
         </p>
       )}
       <table>
@@ -36,7 +43,7 @@ export default function CheckpointList({ route, sliderHour, onHoverCheckpoint, o
         </thead>
         <tbody>
           {route.checkpoints.map((cp, index) => {
-            const at = checkpointAt(cp, sliderHour);
+            const at = checkpointAt(cp, sliderHour, departureOffset, departureIso);
             return (
               <tr
                 key={index}
@@ -48,10 +55,10 @@ export default function CheckpointList({ route, sliderHour, onHoverCheckpoint, o
                 title="Click to fly to this checkpoint on the map"
               >
                 <td>{cp.distance_miles.toFixed(0)}</td>
-                <td>{formatEta(cp.eta_iso)}</td>
-                <td>{at.wind_mph.toFixed(0)} mph</td>
-                <td>{at.rain_in_hr.toFixed(2)}″/h</td>
-                <td>{at.snow_in_hr.toFixed(1)}″/h</td>
+                <td>{formatEta(shiftedEtaIso(cp, departureOffset))}</td>
+                <td>{fmt(at.wind_mph, 0, " mph")}</td>
+                <td>{fmt(at.rain_in_hr, 2, "″/h")}</td>
+                <td>{fmt(at.snow_in_hr, 1, "″/h")}</td>
                 <td>
                   <span className="risk-dot" style={{ backgroundColor: riskColor(at.score) }} />
                   {riskName(at.score)}

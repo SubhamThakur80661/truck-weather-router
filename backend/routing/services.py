@@ -452,9 +452,15 @@ def _fetch_weather_chunk(coordinates):
     return forecasts
 
 
-_weather_cache = {}  # (lat, lng) rounded to 2dp -> (fetched_at, forecast)
+_weather_cache = {}  # (lat, lng) rounded to 2dp -> (fetched_at, forecast, provider)
 _weather_cache_lock = threading.Lock()
 WEATHER_CACHE_TTL = 1800  # seconds
+_last_weather_provider = "Open-Meteo"
+
+
+def last_weather_provider():
+    """Provider(s) behind the most recent fetch_weather call, for the UI."""
+    return _last_weather_provider
 
 
 def _cache_key(lat, lng):
@@ -494,7 +500,7 @@ def fetch_weather(coordinates):
             # progress instead of starting over.
             with _weather_cache_lock:
                 for key, forecast in zip(chunk_keys, fetched):
-                    _weather_cache[key] = (now, forecast)
+                    _weather_cache[key] = (now, forecast, "Open-Meteo")
 
         # Chunks are independent HTTP calls; fetching them concurrently keeps
         # plan latency low even for long routes with many checkpoints.
@@ -525,9 +531,19 @@ def fetch_weather(coordinates):
                 )
                 _fetch_weather_met_norway(still_missing, now)  # raises on failure
 
+    providers = set()
     for index, (lat, lng) in enumerate(coordinates):
+        entry = _weather_cache[_cache_key(lat, lng)]
         if forecasts[index] is None:
-            forecasts[index] = _weather_cache[_cache_key(lat, lng)][1]
+            forecasts[index] = entry[1]
+        providers.add(entry[2] if len(entry) > 2 else "Open-Meteo")
+    global _last_weather_provider
+    if providers == {"MET Norway"}:
+        _last_weather_provider = "MET Norway (fallback)"
+    elif "MET Norway" in providers:
+        _last_weather_provider = "Open-Meteo + MET Norway (fallback)"
+    else:
+        _last_weather_provider = "Open-Meteo"
     return forecasts
 
 
@@ -575,7 +591,7 @@ def _fetch_weather_met_norway(missing, now):
                 snow.append(0.0)
         forecast = {"times": times, "wind_mph": wind, "rain_in_hr": rain, "snow_in_hr": snow}
         with _weather_cache_lock:
-            _weather_cache[key] = (now, forecast)
+            _weather_cache[key] = (now, forecast, "MET Norway")
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         futures = [pool.submit(fetch_one, item) for item in missing.items()]
@@ -589,14 +605,19 @@ def _parse_hour(value):
 
 
 def weather_at(forecast, moment):
-    """Hourly values nearest to ``moment`` (clamped to the forecast range)."""
+    """Hourly values nearest to ``moment`` (clamped to the forecast range).
+
+    A component the provider did not supply (missing series or a null at
+    that hour) comes back as None, never 0.0 — downstream, missing data
+    must classify as Unknown, not as calm weather.
+    """
     times = forecast["times"]
     idx = min(range(len(times)), key=lambda i: abs((times[i] - moment).total_seconds()))
 
     def _value(series):
         if idx < len(series) and series[idx] is not None:
             return float(series[idx])
-        return 0.0
+        return None
 
     return {
         "wind_mph": _value(forecast["wind_mph"]),

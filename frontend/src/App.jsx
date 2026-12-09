@@ -2,12 +2,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import { planRoute } from "./api";
 import CheckpointList from "./components/CheckpointList";
+import DepartureOptimizer from "./components/DepartureOptimizer";
 import MapView from "./components/MapView";
 import ErrorBoundary from "./components/ErrorBoundary";
 import RouteCards from "./components/RouteCards";
 import RouteForm from "./components/RouteForm";
 import TimelineScrubber from "./components/TimelineScrubber";
-import { RISK_LEVELS } from "./risk";
+import { RISK_LEVELS, rankingKey, summaryAt } from "./risk";
 
 function defaultDeparture() {
   const date = new Date(Date.now() + 60 * 60 * 1000);
@@ -34,6 +35,11 @@ export default function App() {
   // null = colour checkpoints by risk at the truck's ETA; a number 0..48 =
   // colour by the forecast at departure + that many hours (slider mode).
   const [sliderHour, setSliderHour] = useState(null);
+  // Applied departure shift (hours) from the departure optimizer. 0 = the
+  // departure in the form; >0 re-evaluates every ETA's weather that many
+  // hours later, from the hourly forecast already in the payload.
+  const [departureOffset, setDepartureOffset] = useState(0);
+  const [fetchedAt, setFetchedAt] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   // Incremented per successful plan; keying results on it replays the
@@ -59,23 +65,54 @@ export default function App() {
     }
   }, [result]);
 
-  const routes = result?.routes ?? [];
+  const baseRoutes = result?.routes ?? [];
+  const departureIso = result?.meta?.departure_datetime ?? null;
+
+  // Routes as viewed at the applied departure: summaries recomputed with
+  // shifted ETAs and the Recommended badge re-ranked for that departure.
+  // At offset 0 these are the server routes untouched.
+  const routes = useMemo(() => {
+    if (!departureOffset || !departureIso) return baseRoutes;
+    const evaluated = baseRoutes.map((route) => ({
+      ...route,
+      summary: summaryAt(route, null, departureOffset, departureIso),
+    }));
+    const ranked = [...evaluated].sort((a, b) => {
+      const ka = rankingKey(a.summary);
+      const kb = rankingKey(b.summary);
+      for (let i = 0; i < ka.length; i += 1) {
+        if (ka[i] !== kb[i]) return ka[i] - kb[i];
+      }
+      return 0;
+    });
+    const bestId = ranked[0]?.id;
+    return evaluated.map((route) => ({ ...route, recommended: route.id === bestId }));
+  }, [baseRoutes, departureOffset, departureIso]);
+
   const selectedRoute = routes.find((r) => r.id === selectedId) ?? routes[0] ?? null;
+
+  // Safety honesty: when every route carries severe/No-Travel exposure at
+  // the viewed departure, say so plainly instead of implying the
+  // least-risk route is safe.
+  const noSafeRoute =
+    routes.length > 0 && routes.every((route) => route.summary.severe_miles > 0);
 
   const sliderLabel = useMemo(() => {
     if (!result) return null;
     const departure = new Date(result.meta.departure_datetime);
     if (sliderHour === null) {
-      return "Showing risk at each checkpoint's ETA";
+      return departureOffset > 0
+        ? `Showing risk at each checkpoint's ETA (departing +${departureOffset}h)`
+        : "Showing risk at each checkpoint's ETA";
     }
-    const forecastTime = new Date(departure.getTime() + sliderHour * 3600 * 1000);
+    const forecastTime = new Date(departure.getTime() + (departureOffset + sliderHour) * 3600 * 1000);
     return `Forecast at +${sliderHour}h — ${forecastTime.toLocaleString(undefined, {
       month: "short",
       day: "numeric",
       hour: "numeric",
       minute: "2-digit",
     })}`;
-  }, [result, sliderHour]);
+  }, [result, sliderHour, departureOffset]);
 
   async function handleSubmit() {
     setLoading(true);
@@ -91,6 +128,8 @@ export default function App() {
       setResult(data);
       setSelectedId(data.routes[0]?.id ?? null);
       setSliderHour(null);
+      setDepartureOffset(0);
+      setFetchedAt(new Date());
       setPlanCount((n) => n + 1);
     } catch (err) {
       setError(err.message);
@@ -117,6 +156,13 @@ export default function App() {
         <aside className="sidebar">
           <RouteForm form={form} onChange={setForm} onSubmit={handleSubmit} loading={loading} />
 
+          <p className="disclosure-note">
+            Honest limit: routes follow the public road network (OSRM / Valhalla) and do not yet
+            account for truck height or weight restrictions, low bridges, or truck-prohibited
+            roads. Weather risk <em>is</em> load-aware — check restrictions for your vehicle
+            before driving.
+          </p>
+
           {error && <div className="error-banner">{error}</div>}
 
           {result && (
@@ -127,7 +173,49 @@ export default function App() {
                   {note}
                 </div>
               ))}
-              <RouteCards routes={routes} selectedId={selectedRoute?.id} onSelect={setSelectedId} sliderHour={sliderHour} onHoverRoute={setHoverRouteId} />
+              <p className="freshness-line">
+                Forecast fetched{" "}
+                {(result.meta.forecast_fetched_at
+                  ? new Date(result.meta.forecast_fetched_at)
+                  : fetchedAt
+                )?.toLocaleString(undefined, {
+                  month: "short",
+                  day: "numeric",
+                  hour: "numeric",
+                  minute: "2-digit",
+                }) ?? "just now"}
+                {result.meta.weather_provider && <> · Source: {result.meta.weather_provider}</>}
+              </p>
+              {noSafeRoute && (
+                <div className="no-safe-banner" role="alert">
+                  <strong>No route currently meets the safety rules.</strong> Every option crosses
+                  severe or No-Travel weather at this departure — the least-risk route is shown,
+                  but it is not safe. Consider delaying departure:{" "}
+                  <button
+                    type="button"
+                    className="link-button"
+                    onClick={() =>
+                      document
+                        .getElementById("departure-optimizer")
+                        ?.scrollIntoView({ behavior: "smooth", block: "start" })
+                    }
+                  >
+                    compare departure times
+                  </button>
+                  .
+                </div>
+              )}
+              <RouteCards routes={routes} selectedId={selectedRoute?.id} onSelect={setSelectedId} sliderHour={sliderHour} onHoverRoute={setHoverRouteId} departureOffset={departureOffset} departureIso={departureIso} />
+
+              <DepartureOptimizer
+                routes={baseRoutes}
+                departureIso={departureIso}
+                appliedOffset={departureOffset}
+                onApply={(offset) => {
+                  setDepartureOffset(offset);
+                  setSliderHour(null);
+                }}
+              />
 
               <details className="risk-details">
                 <summary>How the risk score works</summary>
@@ -161,7 +249,9 @@ export default function App() {
                 <p>
                   “Severe miles” counts road miles scored Severe or No Travel; “high-risk miles”
                   counts miles scored High. Routes rank by fewest severe miles, then fewest high
-                  miles, then lowest average risk, then shortest drive time.
+                  miles, then lowest average risk, then shortest drive time. If the forecast is
+                  missing for a checkpoint it shows as Unknown — never counted as safe, and in
+                  the ranking it counts as High risk.
                 </p>
               </details>
 
@@ -177,17 +267,17 @@ export default function App() {
                 <input
                   type="range"
                   min="0"
-                  max="48"
+                  max={48 - departureOffset}
                   step="1"
                   value={sliderHour ?? 0}
                   aria-label="Forecast hour offset, 0 to 48 hours. Use arrow keys to step."
                   onChange={(event) => setSliderHour(Number(event.target.value))}
                 />
                 <div className="slider-label">{sliderLabel}</div>
-                <TimelineScrubber route={selectedRoute} sliderHour={sliderHour} onFocusCheckpoint={focusOnCheckpoint} />
+                <TimelineScrubber route={selectedRoute} sliderHour={sliderHour} onFocusCheckpoint={focusOnCheckpoint} departureOffset={departureOffset} departureIso={departureIso} />
               </div>
 
-              <CheckpointList route={selectedRoute} sliderHour={sliderHour} onHoverCheckpoint={setHighlightCheckpoint} onFocusCheckpoint={focusOnCheckpoint} />
+              <CheckpointList route={selectedRoute} sliderHour={sliderHour} onHoverCheckpoint={setHighlightCheckpoint} onFocusCheckpoint={focusOnCheckpoint} departureOffset={departureOffset} departureIso={departureIso} />
             </div>
           )}
 
@@ -211,6 +301,7 @@ export default function App() {
               hoverRouteId={hoverRouteId}
               highlightCheckpoint={highlightCheckpoint}
               focusCheckpoint={focusCheckpoint}
+              departureOffset={departureOffset}
             />
           </ErrorBoundary>
         </main>

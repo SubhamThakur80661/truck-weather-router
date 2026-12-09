@@ -96,14 +96,15 @@ function RiskGauge({ avgRisk }) {
   );
 }
 
-export default function RouteCards({ routes, selectedId, onSelect, sliderHour, onHoverRoute }) {
+export default function RouteCards({ routes, selectedId, onSelect, sliderHour, onHoverRoute, departureOffset = 0, departureIso = null }) {
   const explanation = explainRecommendation(routes);
   return (
     <div className="route-cards">
       {routes.map((route, index) => {
-        // Aggregates follow the forecast slider; the Recommended badge
-        // stays ETA-based (it ranks the trip as actually driven).
-        const s = summaryAt(route, sliderHour);
+        // Aggregates follow the forecast slider and any applied departure
+        // shift; the Recommended badge ranks the trip as driven at the
+        // departure currently being viewed.
+        const s = summaryAt(route, sliderHour, departureOffset, departureIso);
         const selected = route.id === selectedId;
         return (
           <button
@@ -149,7 +150,14 @@ export default function RouteCards({ routes, selectedId, onSelect, sliderHour, o
             <div className="route-card-stats">
               <span>{s.distance_miles.toFixed(1)} mi</span>
               <span>{s.checkpoint_count} checkpoints</span>
+              <span>{(s.elevated_pct ?? 0).toFixed(1)}% of route under elevated risk</span>
             </div>
+            {s.unknown_miles > 0 && (
+              <p className="route-card-reason">
+                Forecast unavailable for {s.unknown_miles.toFixed(1)} mi — shown as Unknown, never
+                counted as safe.
+              </p>
+            )}
 
             {sliderHour !== null && (
               <p className="route-card-reason">Risk figures at +{sliderHour}h forecast.</p>

@@ -32,6 +32,10 @@ def _iso(moment):
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _round_or_none(value, digits):
+    return None if value is None else round(value, digits)
+
+
 @api_view(["POST"])
 def plan_route(request):
     serializer = PlanRouteSerializer(data=request.data)
@@ -105,9 +109,11 @@ def plan_route(request):
                 load_weight_lb,
             )
             cp["eta_iso"] = _iso(cp.pop("eta"))
-            cp["wind_mph"] = round(eta_weather["wind_mph"], 1)
-            cp["rain_in_hr"] = round(eta_weather["rain_in_hr"], 3)
-            cp["snow_in_hr"] = round(eta_weather["snow_in_hr"], 2)
+            # Missing forecast components stay null so the UI can show
+            # "Unknown" instead of inventing calm weather.
+            cp["wind_mph"] = _round_or_none(eta_weather["wind_mph"], 1)
+            cp["rain_in_hr"] = _round_or_none(eta_weather["rain_in_hr"], 3)
+            cp["snow_in_hr"] = _round_or_none(eta_weather["snow_in_hr"], 2)
             cp["risk_score"] = score
             cp["risk_level"] = risk.LEVEL_NAMES[score]
             # Weather + risk at departure+0h .. departure+48h for the
@@ -122,9 +128,9 @@ def plan_route(request):
                 )
                 hourly_weather.append(
                     {
-                        "wind_mph": round(weather["wind_mph"], 1),
-                        "rain_in_hr": round(weather["rain_in_hr"], 3),
-                        "snow_in_hr": round(weather["snow_in_hr"], 2),
+                        "wind_mph": _round_or_none(weather["wind_mph"], 1),
+                        "rain_in_hr": _round_or_none(weather["rain_in_hr"], 3),
+                        "snow_in_hr": _round_or_none(weather["snow_in_hr"], 2),
                     }
                 )
                 hourly_scores.append(
@@ -161,6 +167,8 @@ def plan_route(request):
                 "sample_interval_miles": interval_miles,
                 "routes_returned": len(routes),
                 "notes": notes,
+                "forecast_fetched_at": _iso(datetime.now(timezone.utc)),
+                "weather_provider": services.last_weather_provider(),
             },
         }
     )
